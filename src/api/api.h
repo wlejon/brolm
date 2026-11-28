@@ -47,6 +47,9 @@ void tickLMAsync();
 /// unsettled Laya promises. Call at engine shutdown, before the runtime and brotensor go away.
 void shutdownLM();
 
+/// Stops only this thread's LM background jobs and unsettled Laya promises (for Worker threads).
+void shutdownLMWorkerAsync();
+
 } // namespace brolm::api
 
 using brolm::api::installLM;

@@ -181,4 +181,14 @@ void shutdownLM() {
     shutdownLaya();
 }
 
+void shutdownLMWorkerAsync() {
+    shutdownLMJobs();
+    t_loads.clear();
+    t_pending.clear();
+    if (t_box) {
+        std::lock_guard<std::mutex> lk(t_box->mu);
+        t_box->ready.clear();
+    }
+}
+
 }  // namespace brolm::api
