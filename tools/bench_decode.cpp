@@ -161,9 +161,7 @@ int bench_qwen35(const std::string& dir, int prefill_n, int decode_n,
     return 0;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
+int run(int argc, char** argv) {
     std::string path;
     int prefill_n = 512;
     int decode_n  = 128;
@@ -287,4 +285,16 @@ int main(int argc, char** argv) {
 
     brolm::detail::profile::report();
     return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        std::fflush(stdout);
+        std::fprintf(stderr, "brolm_bench_decode: %s\n", e.what());
+        return 1;
+    }
 }
