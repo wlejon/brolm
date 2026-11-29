@@ -91,8 +91,9 @@ q norm). The forward is brotensor's fused ops: the 16-bit GEMV / tensor-core
 linears, `flash_attention_decode` with GQA, soft-capping and sliding windows
 over the KV cache, `flash_attention_gqa_forward` for encoding,
 `fused_residual_rmsnorm` where a residual add meets the next RMS norm, RoPE
-from tables built once for every position. On CUDA the single-token decode
-step is captured as a CUDA graph and replayed: positions, the KV write row
+from tables built once for every position. On CUDA and Vulkan the
+single-token decode step is captured as a graph (a CUDA graph, a recorded
+Vulkan command buffer) and replayed; Metal runs it eagerly. Positions, the KV write row
 and the attention length are device-side values staged between replays
 (`flash_attention_decode_len`, or the masked kernel when soft-capping or a
 window needs it).

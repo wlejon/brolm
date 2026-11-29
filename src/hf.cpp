@@ -1223,12 +1223,12 @@ struct Model::Impl {
         s.cache_len += L;
     }
 
-    // ── the step: one token for each of n hypotheses, captured on CUDA ──
+    // ── the step: one token for each of n hypotheses, captured where the device can ──
     void step(S& s, const int32_t* tokens, int n, bt::Tensor& out) {
         check_memory(s);
         const int pos = s.cache_len;
         const int half = a.head_dim / 2;
-        const bool capture = dev.type == bt::DeviceType::CUDA && bt::graph_capture_available(dev);
+        const bool capture = bt::graph_capture_available(dev);
         const std::size_t at = static_cast<std::size_t>(n - 1);
         if (s.graphs.size() <= at) s.graphs.resize(at + 1);
         std::unique_ptr<GraphStep>& slot = s.graphs[at];
@@ -1292,7 +1292,7 @@ struct Model::Impl {
         } else if (!g.captured) {
             body();  // sizes every buffer, and is this token's step
             bt::sync_all();
-            bt::CudaGraphCapture cap;
+            bt::CudaGraphCapture cap(dev);
             body();
             g.graph = cap.finish();
             g.captured = true;
@@ -1667,7 +1667,7 @@ void Model::forward_last(State& s, const int32_t* ids, int L, bt::Tensor& logits
     Impl& I = *impl_;
     State::Impl& S = *s.impl_;
     I.check_room(S, L);
-    if (L == 1 && S.beams == 1 && I.dev.type == bt::DeviceType::CUDA && bt::graph_capture_available(I.dev)) {
+    if (L == 1 && S.beams == 1 && bt::graph_capture_available(I.dev)) {
         I.step(S, ids, 1, logits);
         return;
     }
