@@ -36,7 +36,7 @@ struct Gemma2Config {
     bool  tie_word_embeddings   = true;
 
     // Gemma-2 specifics.
-    float query_pre_attn_scalar   = 256.0f; // must equal head_dim (see note)
+    float query_pre_attn_scalar   = 256.0f; // queries scaled by 1/sqrt of this
     int   sliding_window          = 4096;   // even layers; odd layers global
     float attn_logit_softcapping  = 50.0f;  // tanh soft-cap inside attention
     float final_logit_softcapping = 30.0f;  // tanh soft-cap on output logits
@@ -59,19 +59,15 @@ struct Gemma2Config {
     // the llama.cpp-convention keys (`gemma2.embedding_length`,
     // `gemma2.attention.head_count`, ...) plus the tokenizer vocab length for
     // `vocab_size`. The gguf metadata does not carry query_pre_attn_scalar; it
-    // is set to head_dim (the 2B/9B invariant the validate() assert enforces).
+    // is set as llama.cpp does (hidden / heads for the 27B, else head_dim).
     // `tie_word_embeddings` is set from whether the file contains an
     // `output.weight` tensor (absent = tied, as llama.cpp drops lm_head for
     // Gemma-2). Throws std::runtime_error on missing required metadata or an
     // architecture mismatch (`general.architecture` != "gemma2").
     static Gemma2Config from_gguf(const brotensor::gguf::File& f);
 
-    // Validate cross-field invariants. Notably query_pre_attn_scalar must equal
-    // head_dim: brotensor's flash_attention_decode applies the built-in
-    // 1/sqrt(head_dim) score scale, which is correct only when the model's
-    // query_pre_attn_scalar matches head_dim (true for 2B/9B; the 27B uses a
-    // distinct scalar and would silently mis-scale, so we reject it here until
-    // a rescale path lands). Throws std::runtime_error on inconsistency.
+    // Validate cross-field invariants (positive dimensions, heads divisible by
+    // KV heads, even head_dim). Throws std::runtime_error on inconsistency.
     void validate() const;
 };
 

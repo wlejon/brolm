@@ -4,6 +4,7 @@
 #include "brolm/detail/device.h"
 
 #include "brotensor/cuda_graph.h"
+#include "brotensor/gguf.h"
 #include "brotensor/json.h"
 #include "brotensor/ops.h"
 #include "brotensor/ops/fused.h"
@@ -24,6 +25,7 @@
 
 namespace bt = brotensor;
 namespace st = brotensor::safetensors;
+namespace gg = brotensor::gguf;
 namespace json = brotensor::json;
 namespace fs = std::filesystem;
 
@@ -74,53 +76,201 @@ struct HfConfig {
     }
 };
 
-HfConfig read_config(const fs::path& dir) {
-    std::ifstream f(dir / "config.json", std::ios::binary);
-    if (!f) fail("no config.json in " + dir.string());
-    std::stringstream ss;
-    ss << f.rdbuf();
+HfConfig parse_config(const std::string& text) {
     HfConfig c;
-    c.root = json::parse(ss.str());
+    c.root = json::parse(text);
     if (const json::Value* t = c.root.find("text_config"); t && t->is_object() && !c.root.contains("hidden_size")) {
         c.text = t;
     }
     return c;
 }
 
+std::string read_file(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) fail("cannot read " + p.string());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
 // ─── the checkpoint's tensors ──────────────────────────────────────────────
 
-struct Tensors {
-    std::vector<st::File> files;
-    std::unordered_map<std::string, const st::TensorView*> by_name;
+// One tensor, from a safetensors file or a GGUF file, under its Hugging Face
+// name. `shape` is outermost-first either way.
+struct Entry {
+    const st::TensorView* sv = nullptr;
+    const gg::TensorInfo* gv = nullptr;
+    std::vector<int64_t> shape;
 
-    const st::TensorView* find(const std::string& n) const {
+    int64_t numel() const {
+        int64_t n = 1;
+        for (int64_t d : shape) n *= d;
+        return n;
+    }
+    bool quant() const { return gv && bt::dtype_is_quant(gv->dtype); }
+    const std::string& name() const { return sv ? sv->name : gv->name; }
+};
+
+struct Tensors {
+    std::vector<st::File> st_owned;
+    std::vector<gg::File> gg_owned;
+    std::unordered_map<std::string, Entry> by_name;
+    std::string gguf_arch;                       // set: a GGUF checkpoint
+    const gg::TensorInfo* rope_freqs = nullptr;  // GGUF: per-frequency divisors (llama 3)
+
+    const Entry* find(const std::string& n) const {
         auto it = by_name.find(n);
-        return it == by_name.end() ? nullptr : it->second;
+        return it == by_name.end() ? nullptr : &it->second;
     }
 };
 
-Tensors open_tensors(const fs::path& dir) {
-    Tensors t;
-    std::vector<fs::path> paths;
-    for (const auto& e : fs::directory_iterator(dir)) {
-        if (e.path().extension() == ".safetensors") paths.push_back(e.path());
+void add_safetensors(Tensors& t, const st::File& f, const std::string& prefix) {
+    for (const auto& v : f.tensors()) {
+        if (!starts_with(v.name, prefix)) continue;
+        Entry e;
+        e.sv = &v;
+        e.shape = v.shape;
+        t.by_name.emplace(v.name.substr(prefix.size()), std::move(e));
     }
-    if (paths.empty()) fail("no *.safetensors in " + dir.string());
-    std::sort(paths.begin(), paths.end());
-    t.files.reserve(paths.size());
-    for (const auto& p : paths) t.files.push_back(st::File::open(p.string()));
-    for (const auto& f : t.files) {
-        for (const auto& v : f.tensors()) t.by_name.emplace(v.name, &v);
-    }
-    // TF-era checkpoints (the original BERTs) name a LayerNorm's gain and
-    // shift gamma / beta.
-    std::vector<std::pair<std::string, const st::TensorView*>> alias;
+}
+
+// TF-era checkpoints (the original BERTs) name a LayerNorm's gain and shift
+// gamma / beta.
+void alias_gamma_beta(Tensors& t) {
+    std::vector<std::pair<std::string, Entry>> alias;
     for (const auto& [n, v] : t.by_name) {
         if (ends_with(n, ".gamma")) alias.emplace_back(n.substr(0, n.size() - 6) + ".weight", v);
         else if (ends_with(n, ".beta")) alias.emplace_back(n.substr(0, n.size() - 5) + ".bias", v);
     }
-    for (const auto& [n, v] : alias) t.by_name.emplace(n, v);
-    return t;
+    for (auto& [n, v] : alias) t.by_name.emplace(n, std::move(v));
+}
+
+// llama.cpp's name for a tensor -> the Hugging Face one ("" = no mapping).
+std::string ggml_to_hf(const std::string& n, const std::string& arch) {
+    std::string kind = ".weight";
+    std::string base = n;
+    if (ends_with(n, ".weight")) base = n.substr(0, n.size() - 7);
+    else if (ends_with(n, ".bias")) { base = n.substr(0, n.size() - 5); kind = ".bias"; }
+    else return "";
+    if (base == "token_embd") return "model.embed_tokens" + kind;
+    if (base == "output_norm") return "model.norm" + kind;
+    if (base == "output") return "lm_head" + kind;
+    if (!starts_with(base, "blk.")) return "";
+    const std::size_t dot = base.find('.', 4);
+    if (dot == std::string::npos) return "";
+    const std::string idx = base.substr(4, dot - 4);
+    const std::string r = base.substr(dot + 1);
+    const bool gemma = starts_with(arch, "gemma");
+    static const std::map<std::string, std::string> roles = {
+        {"attn_norm", "input_layernorm"},
+        {"attn_q", "self_attn.q_proj"},
+        {"attn_k", "self_attn.k_proj"},
+        {"attn_v", "self_attn.v_proj"},
+        {"attn_qkv", "self_attn.qkv_proj"},
+        {"attn_output", "self_attn.o_proj"},
+        {"attn_q_norm", "self_attn.q_norm"},
+        {"attn_k_norm", "self_attn.k_norm"},
+        {"post_attention_norm", "post_attention_layernorm"},
+        {"post_ffw_norm", "post_feedforward_layernorm"},
+        {"ffn_gate", "mlp.gate_proj"},
+        {"ffn_down", "mlp.down_proj"},
+    };
+    std::string hf;
+    if (r == "ffn_norm") hf = gemma ? "pre_feedforward_layernorm" : "post_attention_layernorm";
+    else if (r == "ffn_up") hf = arch == "phi3" ? "mlp.gate_up_proj" : "mlp.up_proj";
+    else if (auto it = roles.find(r); it != roles.end()) hf = it->second;
+    else return "";
+    return "model.layers." + idx + "." + hf + kind;
+}
+
+void add_gguf(Tensors& t, const gg::File& f) {
+    std::string unplaced;
+    for (const auto& v : f.tensors()) {
+        if (v.name == "rope_freqs.weight") { t.rope_freqs = &v; continue; }
+        const std::string hf = ggml_to_hf(v.name, t.gguf_arch);
+        if (hf.empty()) {
+            unplaced += (unplaced.empty() ? "" : ", ") + v.name;
+            continue;
+        }
+        if (!v.dtype_supported) fail("GGUF tensor '" + v.name + "' has an unsupported ggml type");
+        Entry e;
+        e.gv = &v;
+        e.shape.assign(v.shape.rbegin(), v.shape.rend());
+        t.by_name.emplace(hf, std::move(e));
+    }
+    if (!unplaced.empty()) fail("GGUF tensors with no known role: " + unplaced);
+}
+
+// ─── GGUF metadata as config.json ──────────────────────────────────────────
+
+double meta_num(const gg::Value& v) {
+    switch (v.type) {
+        case gg::ValueType::U8: return v.scalar.u8;
+        case gg::ValueType::I8: return v.scalar.i8;
+        case gg::ValueType::U16: return v.scalar.u16;
+        case gg::ValueType::I16: return v.scalar.i16;
+        case gg::ValueType::U32: return v.scalar.u32;
+        case gg::ValueType::I32: return v.scalar.i32;
+        case gg::ValueType::U64: return static_cast<double>(v.scalar.u64);
+        case gg::ValueType::I64: return static_cast<double>(v.scalar.i64);
+        case gg::ValueType::F32: return v.scalar.f32;
+        case gg::ValueType::F64: return v.scalar.f64;
+        case gg::ValueType::Bool: return v.scalar.b ? 1.0 : 0.0;
+        default: return std::nan("");
+    }
+}
+
+std::string gguf_arch_of(const gg::File& f) {
+    const gg::Value* a = f.find_meta("general.architecture");
+    if (!a || a->type != gg::ValueType::String) fail("GGUF file has no general.architecture");
+    return a->str;
+}
+
+// The config.json the metadata stands for, under the usual HF key names.
+std::string gguf_config(const gg::File& f, const std::string& arch) {
+    std::ostringstream o;
+    o.precision(17);
+    o << "{\"model_type\":\"" << (arch == "mistral3" ? "mistral" : arch) << "\",\"architectures\":[\"" << arch
+      << "ForCausalLM\"]";
+    auto put = [&](const char* hf_key, const std::string& key) {
+        if (const gg::Value* v = f.find_meta(arch + "." + key)) {
+            const double x = meta_num(*v);
+            if (!std::isnan(x)) o << ",\"" << hf_key << "\":" << x;
+        }
+    };
+    put("hidden_size", "embedding_length");
+    put("intermediate_size", "feed_forward_length");
+    put("num_hidden_layers", "block_count");
+    put("num_attention_heads", "attention.head_count");
+    put("num_key_value_heads", "attention.head_count_kv");
+    put("head_dim", "attention.key_length");
+    put("rms_norm_eps", "attention.layer_norm_rms_epsilon");
+    put("layer_norm_eps", "attention.layer_norm_epsilon");
+    put("rope_theta", "rope.freq_base");
+    put("max_position_embeddings", "context_length");
+    put("sliding_window", "attention.sliding_window");
+    put("attn_logit_softcapping", "attn_logit_softcapping");
+    put("final_logit_softcapping", "final_logit_softcapping");
+    put("vocab_size", "vocab_size");
+    if (const gg::Value* toks = f.find_meta("tokenizer.ggml.tokens"); toks && toks->type == gg::ValueType::Array) {
+        o << ",\"vocab_size\":" << toks->array.size();
+    }
+    if (const gg::Value* st = f.find_meta(arch + ".rope.scaling.type"); st && st->type == gg::ValueType::String &&
+                                                                         st->str != "none") {
+        double factor = 1.0;
+        if (const gg::Value* fv = f.find_meta(arch + ".rope.scaling.factor")) factor = meta_num(*fv);
+        o << ",\"rope_scaling\":{\"type\":\"" << st->str << "\",\"factor\":" << factor << "}";
+    }
+    if (arch == "gemma2") {
+        // llama.cpp scales Gemma-2 27B's queries by its hidden / heads, the
+        // smaller ones by head_dim: config.json's query_pre_attn_scalar.
+        const gg::Value* h = f.find_meta("gemma2.embedding_length");
+        const gg::Value* nh = f.find_meta("gemma2.attention.head_count");
+        const gg::Value* nl = f.find_meta("gemma2.block_count");
+        if (h && nh && nl && meta_num(*nl) == 46) o << ",\"query_pre_attn_scalar\":" << meta_num(*h) / meta_num(*nh);
+    }
+    o << "}";
+    return o.str();
 }
 
 // ─── reading the layer layout ──────────────────────────────────────────────
@@ -262,10 +412,9 @@ Layout read_layout(const Tensors& t) {
 // ─── rope ──────────────────────────────────────────────────────────────────
 
 // The source row of each destination row for HF's rotate_half -> brotensor's
-// interleaved pairs, over the first num_heads*head_dim rows.
-std::vector<int32_t> rope_rows(int rows, int num_heads, int head_dim) {
-    std::vector<int32_t> order(static_cast<std::size_t>(rows));
-    for (int r = 0; r < rows; ++r) order[static_cast<std::size_t>(r)] = r;
+// interleaved pairs, over num_heads * head_dim rows.
+std::vector<int32_t> rope_rows(int num_heads, int head_dim) {
+    std::vector<int32_t> order(static_cast<std::size_t>(num_heads) * head_dim);
     const int half = head_dim / 2;
     for (int h = 0; h < num_heads; ++h) {
         const int base = h * head_dim;
@@ -275,6 +424,13 @@ std::vector<int32_t> rope_rows(int rows, int num_heads, int head_dim) {
         }
     }
     return order;
+}
+
+// Rows r0 + order[i] (or r0 + i without an order) for i in [0, n).
+std::vector<int32_t> rows_of(int r0, int n, const std::vector<int32_t>* order = nullptr) {
+    std::vector<int32_t> s(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) s[static_cast<std::size_t>(i)] = r0 + (order ? (*order)[static_cast<std::size_t>(i)] : i);
+    return s;
 }
 
 std::vector<float> inv_freqs(const Arch& a, const HfConfig& cfg) {
@@ -353,7 +509,8 @@ Arch read_arch(const HfConfig& cfg, const Tensors& t, const Layout& L, std::stri
     const bool gemma = starts_with(mt, "gemma");
     const bool bert_like = mt == "bert" || mt == "roberta" || mt == "xlm-roberta" || mt == "electra" ||
                            mt == "camembert";
-    if (mt == "gpt_neox" || mt == "falcon" || mt == "bloom" || mt == "gptj" || mt == "phi") {
+    if (mt == "gpt_neox" || mt == "gptneox" || mt == "falcon" || mt == "bloom" || mt == "gptj" || mt == "phi" ||
+        mt == "phi2") {
         fail("model_type '" + mt + "' (interleaved fused QKV / parallel residual / partial rotary) is not supported");
     }
 
@@ -366,8 +523,8 @@ Arch read_arch(const HfConfig& cfg, const Tensors& t, const Layout& L, std::stri
     a.vocab_size = cfg.integer({"vocab_size", "n_vocab"}, 0);
     a.eps = static_cast<float>(cfg.num({"rms_norm_eps", "layer_norm_eps", "layer_norm_epsilon", "norm_eps", "norm_epsilon"}, 1e-6));
     a.max_positions = cfg.integer({"max_position_embeddings", "n_positions", "n_ctx"}, 0);
-    if (a.hidden <= 0 || a.n_q <= 0 || a.head_dim <= 0 || a.vocab_size <= 0) {
-        fail("config.json lacks hidden_size / num_attention_heads / vocab_size");
+    if (a.hidden <= 0 || a.n_q <= 0 || a.head_dim <= 0) {
+        fail("config lacks hidden_size / num_attention_heads");
     }
     if (a.n_q % a.n_kv != 0) fail("num_key_value_heads must divide num_attention_heads");
 
@@ -384,6 +541,10 @@ Arch read_arch(const HfConfig& cfg, const Tensors& t, const Layout& L, std::stri
 
     a.has_lm_head = t.find("lm_head.weight") != nullptr || t.find("embed_out.weight") != nullptr;
     a.tied_lm_head = !a.has_lm_head;
+    const bool head_wanted = a.architecture.find("ForCausalLM") != std::string::npos;
+    if (head_wanted && a.tied_lm_head && !cfg.flag({"tie_word_embeddings"}, true)) {
+        fail("tie_word_embeddings is false but the checkpoint has no lm_head.weight");
+    }
 
     // Causal vs encoder: the declared head first, then the family.
     const std::string& arch = a.architecture;
@@ -400,7 +561,8 @@ Arch read_arch(const HfConfig& cfg, const Tensors& t, const Layout& L, std::stri
     const bool layer_norm = any_bias(R_ATTN_NORM) || any_bias(R_MLP_NORM) || any_bias(R_ATTN_RES_NORM) ||
                             any_bias(R_POST_ATTN) || (a.final_norm && t.find(roots[2] + ".bias"));
     a.norm = layer_norm ? NormKind::Layer : NormKind::RMS;
-    a.norm_plus_one = gemma;
+    // llama.cpp's converter folds Gemma's + 1 into a GGUF's gains.
+    a.norm_plus_one = gemma && t.gguf_arch.empty();
 
     // Placement.
     if (!L.suffix[R_ATTN_RES_NORM].empty()) {
@@ -505,27 +667,48 @@ struct LayerW {
     int window = 0;
 };
 
+st::Dtype st_dtype(bt::Dtype d) {
+    switch (d) {
+        case bt::Dtype::FP32: return st::Dtype::F32;
+        case bt::Dtype::FP16: return st::Dtype::F16;
+        case bt::Dtype::BF16: return st::Dtype::BF16;
+        default: return st::Dtype::Unknown;
+    }
+}
+
+bt::Tensor gather(const bt::Tensor& m, const std::vector<int32_t>& order) {
+    const bt::Tensor idx = bt::Tensor::from_raw_bytes_on(m.device, order.data(), static_cast<int>(order.size()), 1,
+                                                         bt::Dtype::INT32, order.size() * sizeof(int32_t));
+    bt::Tensor out;
+    bt::gather_rows(m, idx, out);
+    return out;
+}
+
 class Loader {
 public:
     Loader(const Tensors& t, bt::Dtype dt, bool transposed) : t_(t), dt_(dt), transposed_(transposed) {}
 
-    const st::TensorView& view(const std::string& n) const {
-        const st::TensorView* v = t_.find(n);
-        if (!v) fail("missing tensor '" + n + "'");
-        return *v;
+    const Entry& view(const std::string& n) const {
+        const Entry* e = t_.find(n);
+        if (!e) fail("missing tensor '" + n + "'");
+        return *e;
     }
 
-    // A (rows, cols) matrix at the compute dtype. Conv1D checkpoints (GPT-2)
-    // store linears as (in, out): `transpose` flips them on the host.
-    bt::Tensor mat(const std::string& n, int rows, int cols, bool transpose = false) const {
-        const st::TensorView& v = view(n);
-        if (v.numel() != static_cast<int64_t>(rows) * cols) {
-            fail("tensor '" + n + "' has " + std::to_string(v.numel()) + " elements, expected " +
-                 std::to_string(rows) + "x" + std::to_string(cols));
-        }
+    // A (rows, cols) matrix. Dense tensors land at the compute dtype; a
+    // quantized one keeps its dtype when `keep_quant` (a matmul weight) and is
+    // dequantized otherwise. Conv1D checkpoints (GPT-2) store linears as
+    // (in, out): `transpose` flips them on the host.
+    bt::Tensor mat(const std::string& n, int rows, int cols, bool transpose = false, bool keep_quant = false) const {
+        const Entry& e = view(n);
+        check(e, n, rows, cols);
         bt::Tensor out;
+        if (e.quant()) {
+            gg::upload_raw(*e.gv, rows, cols, out);
+            if (!keep_quant) out = dequant(out, n);
+            return out;
+        }
         if (transpose && transposed_) {
-            const std::vector<float> src = host_f32(v);
+            const std::vector<float> src = host_f32(e);
             std::vector<float> tr(src.size());
             for (int r = 0; r < rows; ++r)
                 for (int c = 0; c < cols; ++c)
@@ -534,8 +717,29 @@ public:
             bt::cast(f, out, dt_);
             return out;
         }
-        st::upload_as(v, rows, cols, dt_, out);
+        st::upload_as(st_view(e), rows, cols, dt_, out);
         return out;
+    }
+
+    // Rows `sel` of the (rows, cols) matrix `n`, in that order: a slice of a
+    // fused projection, RoPE's row permutation, or both.
+    bt::Tensor mat_rows(const std::string& n, int rows, int cols, const std::vector<int32_t>& sel,
+                        bool transpose = false, bool keep_quant = false) const {
+        const Entry& e = view(n);
+        check(e, n, rows, cols);
+        if (e.quant() && keep_quant) {
+            // A quantized row is a contiguous run of whole blocks.
+            const std::size_t bpr = bt::dtype_storage_bytes(e.gv->dtype, cols);
+            std::vector<uint8_t> bytes(bpr * sel.size());
+            for (std::size_t i = 0; i < sel.size(); ++i)
+                std::memcpy(bytes.data() + i * bpr, e.gv->data + static_cast<std::size_t>(sel[i]) * bpr, bpr);
+            return bt::Tensor::from_raw_bytes_on(bt::default_device(), bytes.data(), static_cast<int>(sel.size()),
+                                                 cols, e.gv->dtype, bytes.size());
+        }
+        bool identity = static_cast<int>(sel.size()) == rows;
+        for (std::size_t i = 0; identity && i < sel.size(); ++i) identity = sel[i] == static_cast<int32_t>(i);
+        bt::Tensor full = mat(n, rows, cols, transpose, false);
+        return identity ? full : gather(full, sel);
     }
 
     // A vector (gain / bias) as (n, 1), optionally + 1 (Gemma's norms).
@@ -548,7 +752,9 @@ public:
         return out;
     }
 
-    static std::vector<float> host_f32(const st::TensorView& v) {
+    static std::vector<float> host_f32(const Entry& e) {
+        if (e.quant()) fail("tensor '" + e.name() + "' is quantized where a dense one is needed");
+        const st::TensorView v = st_view(e);
         const std::size_t n = static_cast<std::size_t>(v.numel());
         std::vector<float> h(n);
         if (v.dtype == st::Dtype::F32) {
@@ -564,6 +770,40 @@ public:
     }
 
 private:
+    static void check(const Entry& e, const std::string& n, int rows, int cols) {
+        if (e.numel() != static_cast<int64_t>(rows) * cols) {
+            fail("tensor '" + n + "' has " + std::to_string(e.numel()) + " elements, expected " +
+                 std::to_string(rows) + "x" + std::to_string(cols));
+        }
+    }
+
+    // A dense entry as a safetensors view (a GGUF tensor's bytes are the same).
+    static st::TensorView st_view(const Entry& e) {
+        if (e.sv) return *e.sv;
+        st::TensorView v;
+        v.name = e.gv->name;
+        v.dtype = st_dtype(e.gv->dtype);
+        if (v.dtype == st::Dtype::Unknown) fail("GGUF tensor '" + e.gv->name + "' has an unsupported dtype");
+        v.shape = e.shape;
+        v.data = e.gv->data;
+        v.nbytes = e.gv->nbytes;
+        return v;
+    }
+
+    bt::Tensor dequant(const bt::Tensor& raw, const std::string& n) const {
+        bt::Tensor f16;
+        switch (raw.dtype) {
+            case bt::Dtype::Q8_0: bt::dequant_q8_0_to_fp16(raw, f16); break;
+            case bt::Dtype::Q4_K: bt::dequant_q4k_to_fp16(raw, f16); break;
+            case bt::Dtype::Q6_K: bt::dequant_q6k_to_fp16(raw, f16); break;
+            default: fail("tensor '" + n + "': no dequantization for its type (Q4_K / Q6_K / Q8_0 are)");
+        }
+        if (dt_ == bt::Dtype::FP16) return f16;
+        bt::Tensor out;
+        bt::cast(f16, out, dt_);
+        return out;
+    }
+
     const Tensors& t_;
     bt::Dtype dt_;
     bool transposed_;
@@ -573,14 +813,6 @@ private:
 bt::Tensor row_slice(const bt::Tensor& m, int r0, int n) {
     bt::Tensor out = bt::Tensor::empty_on(m.device, n, m.cols, m.dtype);
     bt::copy_d2d(m, r0 * m.cols, out, 0, n * m.cols);
-    return out;
-}
-
-bt::Tensor gather(const bt::Tensor& m, const std::vector<int32_t>& order) {
-    const bt::Tensor idx = bt::Tensor::from_raw_bytes_on(m.device, order.data(), static_cast<int>(order.size()), 1,
-                                                         bt::Dtype::INT32, order.size() * sizeof(int32_t));
-    bt::Tensor out;
-    bt::gather_rows(m, idx, out);
     return out;
 }
 
@@ -646,6 +878,7 @@ struct Model::Impl {
     bt::Tensor embed, pos_embed, type_row, lm_head;
     Norm embed_norm, final_norm;
     std::vector<LayerW> layers;
+    float q_scale = 1.0f;  // a query scale left to run time (its weights are quantized)
 
     // rope tables over positions [0, rope_cap): (cap, head_dim / 2) FP32
     std::vector<float> inv_freq;
@@ -753,6 +986,7 @@ struct Model::Impl {
             lin(lw.q, xin, q);
             lin(lw.k, xin, k);
             lin(lw.v, xin, v);
+            if (q_scale != 1.0f) bt::scale_inplace(q, q_scale);
             bt::Tensor* qa = &q;
             bt::Tensor* ka = &k;
             if (a.qk_norm) {
@@ -810,10 +1044,10 @@ struct Model::Impl {
         }
     }
 
-    // h := the embeddings of the L tokens in ids_dev at positions from `pos0`
-    // (Step mode reads the position from graph->idx_pos).
-    void embed_rows(int L, Mode mode, int pos0) {
-        bt::embedding_lookup_forward(embed, static_cast<const int32_t*>(ids_dev.data), L, h);
+    // h holds L raw embedding rows: scale them and add positions / token
+    // types / the embedding norm, positions from `pos0` (Step mode reads the
+    // position from graph->idx_pos).
+    void embed_finish(int L, Mode mode, int pos0) {
         if (a.embed_scale != 1.0f) bt::scale_inplace(h, a.embed_scale);
         if (a.pos == PosKind::Learned) {
             if (mode != Mode::Step) {
@@ -831,6 +1065,11 @@ struct Model::Impl {
         }
     }
 
+    void embed_rows(int L, Mode mode, int pos0) {
+        bt::embedding_lookup_forward(embed, static_cast<const int32_t*>(ids_dev.data), L, h);
+        embed_finish(L, mode, pos0);
+    }
+
     void head(bool last_only, bt::Tensor& out) {
         const int L = x.rows;
         const bt::Tensor src = last_only && L > 1 ? row_view(x, L - 1, 1) : x;
@@ -840,6 +1079,17 @@ struct Model::Impl {
             bt::tanh_forward(out, out);
             bt::scale_inplace(out, a.final_softcap);
         }
+    }
+
+    // A prefill over the L rows in h (already embedded): the stack, then
+    // the logits and the hidden states the caller asked for.
+    void prefill(int L, bool last_only, bt::Tensor& logits_out, bt::Tensor* hidden) {
+        if (!a.causal) fail("forward: an encoder has no cache (use encode)");
+        if (cache_len + L > max_seq) fail("forward: the cache is full (allocate_cache first)");
+        stack(L, Mode::Prefill);
+        head(last_only, logits_out);
+        if (hidden) *hidden = x.clone();
+        cache_len += L;
     }
 
     // ── the captured single-token step ──
@@ -892,12 +1142,7 @@ struct Model::Impl {
         }
         auto body = [&] {
             bt::embedding_lookup_forward(embed, static_cast<const int32_t*>(g.idx_tok.data), 1, h);
-            if (a.embed_scale != 1.0f) bt::scale_inplace(h, a.embed_scale);
-            if (a.pos == PosKind::Learned) {
-                bt::gather_rows(pos_embed, g.idx_pos, tmp);
-                bt::add_inplace(h, tmp);
-            }
-            if (a.token_types) bt::add_row_bias_inplace(h, type_row);
+            embed_finish(1, Mode::Step, pos);
             stack(1, Mode::Step);
             head(false, logits);
         };
@@ -917,33 +1162,32 @@ struct Model::Impl {
         g.mask_len = pos + 1;
         return true;
     }
+
+    // ── loading ──
+    void build(const HfConfig& cfg, const Tensors& t, const LoadOptions& opts, Config& out_cfg);
 };
 
-Model::Model() : impl_(std::make_unique<Impl>()) {}
-Model::~Model() = default;
-
-const Arch& Model::arch() const { return impl_->a; }
-int Model::cache_len() const { return impl_->cache_len; }
-
-std::unique_ptr<Model> Model::load(const std::string& dir_s, const LoadOptions& opts) {
-    bt::init();
-    const fs::path dir(dir_s);
-    const HfConfig cfg = read_config(dir);
-    const Tensors t = open_tensors(dir);
+void Model::Impl::build(const HfConfig& cfg, const Tensors& t, const LoadOptions& opts, Config& out_cfg) {
     const Layout L = read_layout(t);
     std::string roots[4];
-
-    std::unique_ptr<Model> m(new Model());
-    Impl& I = *m->impl_;
-    I.a = read_arch(cfg, t, L, roots, opts);
-    Arch& a = I.a;
-    I.dev = bt::default_device();
-    I.dt = brolm::compute_dtype();
-    if (opts.bf16 && I.dev.is_gpu()) I.dt = bt::Dtype::BF16;
-    if (a.pos == PosKind::Rope) I.inv_freq = inv_freqs(a, cfg);
+    a = read_arch(cfg, t, L, roots, opts);
+    dev = bt::default_device();
+    dt = brolm::compute_dtype();
+    if (opts.bf16 && dev.is_gpu()) dt = bt::Dtype::BF16;
+    if (a.pos == PosKind::Rope) {
+        inv_freq = inv_freqs(a, cfg);
+        if (t.rope_freqs) {
+            // llama.cpp stores Llama 3's frequency scaling as divisors.
+            if (t.rope_freqs->dtype != bt::Dtype::FP32 || t.rope_freqs->numel != static_cast<int64_t>(inv_freq.size())) {
+                fail("GGUF rope_freqs must be head_dim / 2 FP32 values");
+            }
+            const float* d = reinterpret_cast<const float*>(t.rope_freqs->data);
+            for (std::size_t i = 0; i < inv_freq.size(); ++i) inv_freq[i] /= d[i];
+        }
+    }
 
     const bool conv1d = a.model_type == "gpt2";
-    const Loader ld(t, I.dt, conv1d);
+    const Loader ld(t, dt, conv1d);
     const int H = a.hidden, HD = a.head_dim, QD = a.n_q * HD, KD = a.n_kv * HD, F = a.intermediate;
     const float plus = a.norm_plus_one ? 1.0f : 0.0f;
 
@@ -951,42 +1195,51 @@ std::unique_ptr<Model> Model::load(const std::string& dir_s, const LoadOptions& 
         n.gamma = ld.vec(base + ".weight", len, plus);
         if (a.norm == NormKind::Layer) {
             if (t.find(base + ".bias")) n.beta = ld.vec(base + ".bias", len);
-            else n.beta = bt::Tensor::zeros_on(I.dev, len, 1, I.dt);
+            else n.beta = bt::Tensor::zeros_on(dev, len, 1, dt);
         }
     };
-    auto load_lin = [&](const std::string& base, int out, int in, bool want_bias, Lin& l) {
-        l.W = ld.mat(base + ".weight", out, in, /*transpose=*/true);
-        if (want_bias && t.find(base + ".bias")) l.b = ld.mat(base + ".bias", out, 1);
+    // Rows `sel` of the (total, in) projection `base` (and of its bias).
+    auto load_lin = [&](const std::string& base, int total, int in, const std::vector<int32_t>& sel, Lin& l) {
+        l.W = ld.mat_rows(base + ".weight", total, in, sel, /*transpose=*/true, /*keep_quant=*/true);
+        if (t.find(base + ".bias")) l.b = ld.mat_rows(base + ".bias", total, 1, sel);
     };
 
     a.vocab_size = static_cast<int>(ld.view(roots[0] + ".weight").shape[0]);
-    m->config_.vocab_size = a.vocab_size;
-    I.embed = ld.mat(roots[0] + ".weight", a.vocab_size, H);
+    out_cfg.vocab_size = a.vocab_size;
+    const std::string embed_name = roots[0] + ".weight";
+    embed = ld.mat(embed_name, a.vocab_size, H);
     if (a.pos == PosKind::Learned) {
-        const st::TensorView& pv = ld.view(roots[1] + ".weight");
-        I.pos_embed = ld.mat(roots[1] + ".weight", static_cast<int>(pv.shape[0]), H);
+        const Entry& pv = ld.view(roots[1] + ".weight");
+        pos_embed = ld.mat(roots[1] + ".weight", static_cast<int>(pv.shape[0]), H);
         a.max_positions = static_cast<int>(pv.shape[0]) - a.position_offset;
     }
     if (a.token_types) {
         const std::string tt = find_root(t, L, {"embeddings.token_type_embeddings"}) + ".weight";
-        I.type_row = row_slice(ld.mat(tt, static_cast<int>(ld.view(tt).shape[0]), H), 0, 1);
+        type_row = row_slice(ld.mat(tt, static_cast<int>(ld.view(tt).shape[0]), H), 0, 1);
     }
-    if (a.embed_norm) load_norm(roots[3], H, I.embed_norm);
-    if (a.final_norm) load_norm(roots[2], H, I.final_norm);
+    if (a.embed_norm) load_norm(roots[3], H, embed_norm);
+    if (a.final_norm) load_norm(roots[2], H, final_norm);
     if (a.causal || a.has_lm_head) {
-        if (t.find("lm_head.weight")) I.lm_head = ld.mat("lm_head.weight", a.vocab_size, H);
-        else if (t.find("embed_out.weight")) I.lm_head = ld.mat("embed_out.weight", a.vocab_size, H);
-        else I.lm_head = I.embed;
+        const char* head_name = t.find("lm_head.weight") ? "lm_head.weight"
+                                : t.find("embed_out.weight") ? "embed_out.weight" : nullptr;
+        if (head_name) lm_head = ld.mat(head_name, a.vocab_size, H, false, /*keep_quant=*/true);
+        else if (ld.view(embed_name).quant()) lm_head = ld.mat(embed_name, a.vocab_size, H, false, true);
+        else lm_head = embed;
     }
 
+    // RoPE's rotate_half order -> brotensor's interleaved pairs, except where
+    // llama.cpp's converter already stored the pairs interleaved (its "llama"
+    // rope: LLaMA / Mistral GGUFs).
     const bool rope = a.pos == PosKind::Rope;
-    const std::vector<int32_t> q_perm = rope ? rope_rows(QD, a.n_q, HD) : std::vector<int32_t>{};
-    const std::vector<int32_t> k_perm = rope ? rope_rows(KD, a.n_kv, HD) : std::vector<int32_t>{};
-    const std::vector<int32_t> hd_perm = rope ? rope_rows(HD, 1, HD) : std::vector<int32_t>{};
+    const bool interleaved = t.gguf_arch == "llama" || t.gguf_arch == "mistral3";
+    const bool permute = rope && !interleaved;
+    const std::vector<int32_t> q_perm = rope_rows(a.n_q, HD);
+    const std::vector<int32_t> k_perm = rope_rows(a.n_kv, HD);
+    const std::vector<int32_t> hd_perm = rope_rows(1, HD);
 
-    I.layers.resize(static_cast<std::size_t>(a.layers));
+    layers.resize(static_cast<std::size_t>(a.layers));
     for (int i = 0; i < a.layers; ++i) {
-        LayerW& lw = I.layers[static_cast<std::size_t>(i)];
+        LayerW& lw = layers[static_cast<std::size_t>(i)];
         lw.window = a.layer_window[static_cast<std::size_t>(i)];
         const std::string p = L.layer_prefix + std::to_string(i) + ".";
         auto has = [&](Role r) { return !L.suffix[r].empty(); };
@@ -1006,44 +1259,37 @@ std::unique_ptr<Model> Model::load(const std::string& dir_s, const LoadOptions& 
         }
 
         // Attention projections: separate, or one fused [q; k; v].
+        const std::vector<int32_t>* qp = permute ? &q_perm : nullptr;
+        const std::vector<int32_t>* kp = permute ? &k_perm : nullptr;
         if (has(R_QKV)) {
-            Lin f;
-            load_lin(nm(R_QKV), QD + 2 * KD, H, true, f);
-            lw.q.W = row_slice(f.W, 0, QD);
-            lw.k.W = row_slice(f.W, QD, KD);
-            lw.v.W = row_slice(f.W, QD + KD, KD);
-            if (f.b.size()) {
-                lw.q.b = row_slice(f.b, 0, QD);
-                lw.k.b = row_slice(f.b, QD, KD);
-                lw.v.b = row_slice(f.b, QD + KD, KD);
-            }
+            const int T = QD + 2 * KD;
+            load_lin(nm(R_QKV), T, H, rows_of(0, QD, qp), lw.q);
+            load_lin(nm(R_QKV), T, H, rows_of(QD, KD, kp), lw.k);
+            load_lin(nm(R_QKV), T, H, rows_of(QD + KD, KD), lw.v);
         } else {
-            load_lin(nm(R_Q), QD, H, true, lw.q);
-            load_lin(nm(R_K), KD, H, true, lw.k);
-            load_lin(nm(R_V), KD, H, true, lw.v);
+            load_lin(nm(R_Q), QD, H, rows_of(0, QD, qp), lw.q);
+            load_lin(nm(R_K), KD, H, rows_of(0, KD, kp), lw.k);
+            load_lin(nm(R_V), KD, H, rows_of(0, KD), lw.v);
         }
-        load_lin(nm(R_O), H, QD, true, lw.o);
+        load_lin(nm(R_O), H, QD, rows_of(0, H), lw.o);
         if (a.qk_norm) {
             load_norm(nm(R_Q_NORM), HD, lw.q_norm);
             load_norm(nm(R_K_NORM), HD, lw.k_norm);
-        }
-        if (rope) {
-            lw.q.W = gather(lw.q.W, q_perm);
-            lw.k.W = gather(lw.k.W, k_perm);
-            if (lw.q.b.size()) lw.q.b = gather(lw.q.b, q_perm);
-            if (lw.k.b.size()) lw.k.b = gather(lw.k.b, k_perm);
-            if (a.qk_norm) {
-                lw.q_norm.gamma = gather(lw.q_norm.gamma, hd_perm);
-                lw.k_norm.gamma = gather(lw.k_norm.gamma, hd_perm);
-                if (lw.q_norm.beta.size()) lw.q_norm.beta = gather(lw.q_norm.beta, hd_perm);
-                if (lw.k_norm.beta.size()) lw.k_norm.beta = gather(lw.k_norm.beta, hd_perm);
+            if (permute) {
+                for (Norm* n : {&lw.q_norm, &lw.k_norm}) {
+                    n->gamma = gather(n->gamma, hd_perm);
+                    if (n->beta.size()) n->beta = gather(n->beta, hd_perm);
+                }
             }
         }
         if (a.query_scale != 1.0f) {
-            // Fold the extra query scale where q is last linear in it.
+            // Fold the extra query scale into what q is last linear in; a
+            // quantized q projection scales q at run time instead.
             if (a.qk_norm) {
                 bt::scale_inplace(lw.q_norm.gamma, a.query_scale);
                 if (lw.q_norm.beta.size()) bt::scale_inplace(lw.q_norm.beta, a.query_scale);
+            } else if (bt::dtype_is_quant(lw.q.W.dtype)) {
+                q_scale = a.query_scale;
             } else {
                 bt::scale_inplace(lw.q.W, a.query_scale);
                 if (lw.q.b.size()) bt::scale_inplace(lw.q.b, a.query_scale);
@@ -1052,25 +1298,115 @@ std::unique_ptr<Model> Model::load(const std::string& dir_s, const LoadOptions& 
 
         // MLP.
         if (has(R_GATE_UP)) {
-            Lin f;
-            load_lin(nm(R_GATE_UP), 2 * F, H, true, f);
-            lw.gate.W = row_slice(f.W, 0, F);
-            lw.up.W = row_slice(f.W, F, F);
-            if (f.b.size()) {
-                lw.gate.b = row_slice(f.b, 0, F);
-                lw.up.b = row_slice(f.b, F, F);
-            }
-            load_lin(nm(R_DOWN), H, F, true, lw.down);
+            load_lin(nm(R_GATE_UP), 2 * F, H, rows_of(0, F), lw.gate);
+            load_lin(nm(R_GATE_UP), 2 * F, H, rows_of(F, F), lw.up);
+            load_lin(nm(R_DOWN), H, F, rows_of(0, H), lw.down);
         } else if (a.gated) {
-            load_lin(nm(R_GATE), F, H, true, lw.gate);
-            load_lin(nm(R_UP), F, H, true, lw.up);
-            load_lin(nm(R_DOWN), H, F, true, lw.down);
+            load_lin(nm(R_GATE), F, H, rows_of(0, F), lw.gate);
+            load_lin(nm(R_UP), F, H, rows_of(0, F), lw.up);
+            load_lin(nm(R_DOWN), H, F, rows_of(0, H), lw.down);
         } else {
-            load_lin(nm(R_FC1), F, H, true, lw.fc1);
-            load_lin(nm(R_FC2), H, F, true, lw.fc2);
+            load_lin(nm(R_FC1), F, H, rows_of(0, F), lw.fc1);
+            load_lin(nm(R_FC2), H, F, rows_of(0, H), lw.fc2);
         }
     }
     bt::sync_all();
+}
+
+Model::Model() : impl_(std::make_unique<Impl>()) {}
+Model::~Model() = default;
+
+const Arch& Model::arch() const { return impl_->a; }
+int Model::cache_len() const { return impl_->cache_len; }
+
+namespace {
+
+// The .gguf files of one model: `p` and, when its name says it is shard i of
+// n ("-00001-of-00003.gguf"), its sibling shards.
+std::vector<fs::path> gguf_shards(const fs::path& p) {
+    const std::string name = p.filename().string();
+    const std::size_t of = name.rfind("-of-");
+    const std::size_t dash = of == std::string::npos ? std::string::npos : name.rfind('-', of - 1);
+    if (dash == std::string::npos) return {p};
+    const std::string stem = name.substr(0, dash + 1);
+    const std::string tail = name.substr(of);
+    std::vector<fs::path> out;
+    for (const auto& e : fs::directory_iterator(p.parent_path())) {
+        const std::string n = e.path().filename().string();
+        if (starts_with(n, stem) && ends_with(n, tail)) out.push_back(e.path());
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+}  // namespace
+
+std::unique_ptr<Model> Model::load(const std::string& path_s, const LoadOptions& opts) {
+    bt::init();
+    const fs::path path(path_s);
+    Tensors t;
+
+    fs::path gguf;
+    if (fs::is_regular_file(path)) {
+        if (path.extension() != ".gguf") fail(path.string() + " is neither a directory nor a .gguf file");
+        gguf = path;
+    } else if (!fs::exists(path / "config.json")) {
+        std::vector<fs::path> found;
+        for (const auto& e : fs::directory_iterator(path)) {
+            const std::string n = e.path().filename().string();
+            if (e.path().extension() == ".gguf" && !starts_with(n, "mmproj")) found.push_back(e.path());
+        }
+        if (found.empty()) fail("no config.json or .gguf in " + path.string());
+        std::sort(found.begin(), found.end());
+        gguf = found[0];
+        if (gguf_shards(gguf).size() != found.size()) {
+            fail(path.string() + " holds several .gguf models; name the file");
+        }
+    }
+
+    if (!gguf.empty()) {
+        for (const auto& s : gguf_shards(gguf)) t.gg_owned.push_back(gg::File::open(s.string()));
+        std::vector<const gg::File*> ptrs;
+        for (const auto& f : t.gg_owned) ptrs.push_back(&f);
+        return load(ptrs, opts);
+    }
+
+    const HfConfig cfg = parse_config(read_file(path / "config.json"));
+    std::vector<fs::path> paths;
+    for (const auto& e : fs::directory_iterator(path)) {
+        if (e.path().extension() == ".safetensors") paths.push_back(e.path());
+    }
+    if (paths.empty()) fail("no *.safetensors in " + path.string());
+    std::sort(paths.begin(), paths.end());
+    t.st_owned.reserve(paths.size());
+    for (const auto& p : paths) t.st_owned.push_back(st::File::open(p.string()));
+    for (const auto& f : t.st_owned) add_safetensors(t, f, "");
+    alias_gamma_beta(t);
+    std::unique_ptr<Model> m(new Model());
+    m->impl_->build(cfg, t, opts, m->config_);
+    return m;
+}
+
+std::unique_ptr<Model> Model::load(const std::vector<const st::File*>& shards, const std::string& config_json,
+                                   const std::string& prefix, const LoadOptions& opts) {
+    bt::init();
+    if (shards.empty()) fail("no safetensors shards");
+    Tensors t;
+    for (const st::File* f : shards) add_safetensors(t, *f, prefix);
+    alias_gamma_beta(t);
+    std::unique_ptr<Model> m(new Model());
+    m->impl_->build(parse_config(config_json), t, opts, m->config_);
+    return m;
+}
+
+std::unique_ptr<Model> Model::load(const std::vector<const gg::File*>& shards, const LoadOptions& opts) {
+    bt::init();
+    if (shards.empty()) fail("no GGUF shards");
+    Tensors t;
+    t.gguf_arch = gguf_arch_of(*shards[0]);
+    for (const gg::File* f : shards) add_gguf(t, *f);
+    std::unique_ptr<Model> m(new Model());
+    m->impl_->build(parse_config(gguf_config(*shards[0], t.gguf_arch)), t, opts, m->config_);
     return m;
 }
 
@@ -1092,27 +1428,43 @@ void Model::allocate_cache(int max_seq_len) {
 
 void Model::reset_cache() { impl_->cache_len = 0; }
 
+void Model::truncate_cache(int len) {
+    if (len < 0 || len > impl_->cache_len) fail("truncate_cache: len out of range");
+    impl_->cache_len = len;
+}
+
 void Model::forward_last(const int32_t* ids, int L, bt::Tensor& logits) {
     Impl& I = *impl_;
     if (L <= 0) fail("forward_last: L must be positive");
     if (I.cache_len + L > I.max_seq) fail("forward_last: the cache is full");
-    if (L == 1 && I.step(ids[0], logits)) return;
+    if (L == 1 && I.a.causal && I.step(ids[0], logits)) return;
     I.ids_dev = idx_tensor(ids, L, I.dev);
     I.embed_rows(L, Impl::Mode::Prefill, I.cache_len);
-    I.stack(L, Impl::Mode::Prefill);
-    I.head(true, logits);
-    I.cache_len += L;
+    I.prefill(L, true, logits, nullptr);
 }
 
-void Model::forward(const int32_t* ids, int L, bt::Tensor& logits) {
+void Model::forward(const int32_t* ids, int L, bt::Tensor& logits, bt::Tensor* hidden) {
     Impl& I = *impl_;
     if (L <= 0) fail("forward: L must be positive");
-    if (I.cache_len + L > I.max_seq) fail("forward: the cache is full");
     I.ids_dev = idx_tensor(ids, L, I.dev);
     I.embed_rows(L, Impl::Mode::Prefill, I.cache_len);
-    I.stack(L, Impl::Mode::Prefill);
-    I.head(false, logits);
-    I.cache_len += L;
+    I.prefill(L, false, logits, hidden);
+}
+
+void Model::embed_tokens(const int32_t* ids, int L, bt::Tensor& out) {
+    Impl& I = *impl_;
+    if (L <= 0) fail("embed_tokens: L must be positive");
+    I.ids_dev = idx_tensor(ids, L, I.dev);
+    bt::embedding_lookup_forward(I.embed, static_cast<const int32_t*>(I.ids_dev.data), L, out);
+}
+
+void Model::forward_embeds(const bt::Tensor& embeds, int L, bt::Tensor& logits, bt::Tensor* hidden) {
+    Impl& I = *impl_;
+    if (L <= 0) fail("forward_embeds: L must be positive");
+    if (embeds.rows != L || embeds.cols != I.a.hidden) fail("forward_embeds: embeds must be (L, hidden)");
+    I.h = embeds.clone();
+    I.embed_finish(L, Impl::Mode::Prefill, I.cache_len);
+    I.prefill(L, false, logits, hidden);
 }
 
 void Model::encode(const int32_t* ids, int L, bt::Tensor& hidden) {

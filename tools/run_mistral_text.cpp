@@ -3,7 +3,7 @@
 // Loads a quantized Mistral text GGUF (Q4_K_M / Q6_K / Q8_0) + the native
 // tekken tokenizer, encodes a prompt, runs greedy/sampled autoregressive
 // generation, and prints the decoded completion. This is the end-to-end
-// text path — tokenizer → DenseDecoder forward → sampler → detokenize — on
+// text path — tokenizer → decoder forward → sampler → detokenize — on
 // the real 24B weights.
 //
 // The quant matmul/dequant kernels are GPU-only, so this needs a CUDA build:

@@ -9,14 +9,13 @@
 //
 // Unlike qwen35::TextModel, EVERY layer is the same plain dense block — no
 // hybrid Gated DeltaNet linear-attention layers, no attn_output_gate. It is
-// architecturally the same decoder as brolm::qwen::Qwen3Model /
-// brolm::detail::DenseDecoder (GQA, per-head QK-norm, SwiGLU, RMSNorm), with
-// one difference: full-rotary M-RoPE (three interleaved position streams
-// t/h/w spanning the WHOLE head_dim — DenseDecoder only supports a single
-// scalar-position 1-D RoPE stream) plus an optional DeepStack injection hook.
-// Because of that RoPE mismatch this is its own implementation rather than a
-// DenseDecoder specialization — the same call qwen35_text.cpp made for its
-// (also M-RoPE) hybrid decoder.
+// architecturally the same decoder as brolm::qwen::Qwen3Model (GQA, per-head
+// QK-norm, SwiGLU, RMSNorm), with one difference: full-rotary M-RoPE (three
+// interleaved position streams t/h/w spanning the WHOLE head_dim, where the
+// generic brolm::hf decoder runs one scalar-position 1-D RoPE stream) plus an
+// optional DeepStack injection hook. Because of that RoPE difference this is
+// its own implementation — the same call qwen35_text.cpp made for its (also
+// M-RoPE) hybrid decoder.
 //
 // One decoder layer, residual stream `h` of width hidden_size:
 //

@@ -1,10 +1,9 @@
 #include "brolm/llm2vec.h"
 
-#include "brolm/detail/dense_decoder.h"
 #include "brotensor/json.h"
-#include "brolm/detail/weights.h"
 
 #include "brotensor/ops.h"
+#include "brotensor/runtime.h"
 #include "brotensor/safetensors.h"
 #include "brotensor/tensor.h"
 
@@ -43,20 +42,17 @@ std::string slurp(const std::string& path) {
 // (LLaMA has none). The encoder never runs an lm_head, so tie the (unused) head
 // to the embedding matrix — this lets the checkpoint omit lm_head.weight while
 // load_weights still succeeds.
-brolm::detail::DenseDecoderConfig to_core_config(const Config& c) {
-    brolm::detail::DenseDecoderConfig d;
-    d.vocab_size          = c.vocab_size;
-    d.hidden_size         = c.hidden_size;
-    d.intermediate_size   = c.intermediate_size;
-    d.num_hidden_layers   = c.num_hidden_layers;
-    d.num_attention_heads = c.num_attention_heads;
-    d.num_key_value_heads = c.num_key_value_heads;
-    d.head_dim            = c.head_dim;
-    d.rms_norm_eps        = c.rms_norm_eps;
-    d.rope_theta          = c.rope_theta;
-    d.use_qk_norm         = false;   // LLaMA has no QK-norm
-    d.tie_word_embeddings = true;    // lm_head unused by the encoder
-    return d;
+// The config.json the typed config stands for.
+std::string config_json(const Config& c) {
+    std::ostringstream o;
+    o.precision(9);
+    o << "{\"model_type\":\"llama\",\"architectures\":[\"LlamaModel\"]"
+      << ",\"vocab_size\":" << c.vocab_size << ",\"hidden_size\":" << c.hidden_size
+      << ",\"intermediate_size\":" << c.intermediate_size << ",\"num_hidden_layers\":" << c.num_hidden_layers
+      << ",\"num_attention_heads\":" << c.num_attention_heads
+      << ",\"num_key_value_heads\":" << c.num_key_value_heads << ",\"head_dim\":" << c.head_dim
+      << ",\"rms_norm_eps\":" << c.rms_norm_eps << ",\"rope_theta\":" << c.rope_theta << "}";
+    return o.str();
 }
 
 }  // namespace
@@ -114,31 +110,30 @@ void Config::validate() const {
 
 // ─── Encoder ─────────────────────────────────────────────────────────────────
 
-Encoder::Encoder(const Config& cfg)
-    : cfg_(cfg), core_(to_core_config(cfg)) {}
+Encoder::Encoder(const Config& cfg) : cfg_(cfg) { cfg_.validate(); }
 
 Encoder::~Encoder() = default;
 
 void Encoder::load_weights(const st::File& f, const std::string& prefix) {
-    const std::vector<const st::File*> shards = {&f};
-    load_weights(shards, prefix);
+    load_weights(std::vector<const st::File*>{&f}, prefix);
 }
 
 void Encoder::load_weights(const std::vector<const st::File*>& shards,
                            const std::string& prefix) {
-    if (shards.empty()) fail("load_weights: no safetensors shards");
-    brolm::detail::weights::SafetensorsSource src(shards, prefix);
-    core_.load_weights(src);
+    brolm::hf::LoadOptions opts;
+    opts.bidirectional = true;
+    core_ = brolm::hf::Model::load(shards, config_json(cfg_), prefix, opts);
 }
 
 void Encoder::encode(const int32_t* ids, int L, bt::Tensor& hidden_out) {
-    core_.forward_encode(ids, L, hidden_out);
+    if (!core_) fail("weights not loaded");
+    core_->encode(ids, L, hidden_out);
 }
 
 void Encoder::encode_pooled(const int32_t* ids, int L, bt::Tensor& emb_out,
                             const float* pool_mask) {
     bt::Tensor hidden;
-    core_.forward_encode(ids, L, hidden);   // (L, hidden_size)
+    encode(ids, L, hidden);   // (L, hidden_size)
 
     // masked_mean_pool_forward wants a device-resident length-L mask (1 valid /
     // 0 invalid) or null for "all valid". Upload the host mask to the compute

@@ -68,7 +68,7 @@ inference is checked on hardware that has the weights.
 | `brolm/nllb.h`, `nllb_config.h`, `tokenizer_nllb.h` | NLLB-200 encoder-decoder translation |
 | `brolm/modernbert.h`, `modernbert_config.h` | ModernBERT encoder |
 | `brolm/laya*.h` | Laya decision model on ModernBERT: choice / score / yes-no questions, a request scheduler packing concurrent callers into one forward per device, and soft-token gradients |
-| `brolm/hf.h` | Any Hugging Face transformer checkpoint (`config.json` + safetensors) with no model-specific code — see [docs/hf.md](docs/hf.md) |
+| `brolm/hf.h` | Any Hugging Face transformer checkpoint (`config.json` + safetensors, or a GGUF file) with no model-specific code; the decoder under Qwen3 / Mistral 3 text / Gemma-2 / LLM2Vec — see [docs/hf.md](docs/hf.md) |
 | `brolm/sampler.h`, `brolm/grammar.h`, `brolm/grammar_jit.h` | Samplers and penalties (min-p, DRY, repetition); regex/grammar-constrained decoding with DFA logit masks, JIT-compiled through brass |
 | `brolm/alignment_adapter.h` | Trainable adapter: LLM hidden states → diffusion-conditioning tensors |
 | `brolm/api.h` | The bronze JavaScript binding (`bro.lm`) |
@@ -123,8 +123,9 @@ brolm::qwen::Qwen3Model model(cfg);
 model.load_weights(f);
 ```
 
-GGUF covers Qwen3 (model + tokenizer + config), T5 (model + tokenizer + config)
-and Whisper (tokenizer). BF16 weights load on every backend. On-disk quants
+GGUF covers the dense decoders `brolm::hf` reads (Qwen2/3, LLaMA, Mistral,
+Gemma 1/2, Phi-3: model + config, named class or not, Qwen3 tokenizer too),
+T5 (model + tokenizer + config) and Whisper (tokenizer). BF16 weights load on every backend. On-disk quants
 (Q4_K / Q6_K / Q8_0) are kept in their original dtype and dispatched through
 brotensor's quant-carrier kernels, which exist on the GPU backends (CUDA, Metal
 and Vulkan) — the CPU backend is FP32-only and cannot run a quantised GGUF. Dense tensors whose downstream op is

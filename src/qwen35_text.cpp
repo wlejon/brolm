@@ -123,8 +123,8 @@ TextModel::TextModel(const Qwen35Config::Text& cfg) : cfg_(cfg) {
 
 // ─── CUDA-graph decode state ────────────────────────────────────────────────
 //
-// One captured single-token step, replayed per generated token (the
-// DenseDecoder treatment). The host scalars the eager step bakes in become
+// One captured single-token step, replayed per generated token (as the
+// generic brolm::hf decoder does). The host scalars the eager step bakes in become
 // device state staged between replays: the M-RoPE positions (rows of the
 // cached tables), the full-attention KV append row (scatter_rows) and the
 // attention length (a valid-key mask for flash_attention_decode_masked). The

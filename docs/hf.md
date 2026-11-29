@@ -1,15 +1,22 @@
 # brolm::hf — Hugging Face checkpoints without model code
 
-`brolm::hf::Model::load(dir)` runs a transformer checkpoint from a directory
-holding `config.json` and `*.safetensors`, with no code written for that
-model. `brolm_hf` is the command line over it:
+`brolm::hf::Model::load(path)` runs a transformer checkpoint with no code
+written for that model: a directory holding `config.json` and
+`*.safetensors`, or a `.gguf` file (or a directory holding one GGUF model,
+shards included). `brolm_hf` is the command line over it:
 
 ```
-brolm_hf describe <dir>                      # what the reader made of it
-brolm_hf generate <dir> --ids 1,2,3 --new 16 # greedy continuation
-brolm_hf bench <dir> --prompt 128 --new 64   # prefill / decode timing
-brolm_hf encode <dir> --ids-file ids.i32 --out h.f32 [--bidirectional]
+brolm_hf describe <path>                      # what the reader made of it
+brolm_hf generate <path> --ids 1,2,3 --new 16 # greedy continuation
+brolm_hf bench <path> --prompt 128 --new 64   # prefill / decode timing
+brolm_hf encode <path> --ids-file ids.i32 --out h.f32 [--bidirectional]
 ```
+
+It is also the decoder under brolm's named LLM classes: `qwen::Qwen3Model`,
+`mistral3::TextModel`, `gemma::Gemma2Model` and `llm2vec::Encoder` keep their
+typed configs and turn them into the `config.json` the reader takes
+(`Model::load(shards, config_json, prefix)`), so every one of them gets the
+captured decode step, GGUF and quantized weights.
 
 ## How a checkpoint is read
 
@@ -41,6 +48,23 @@ brolm_hf encode <dir> --ids-file ids.i32 --out h.f32 [--bidirectional]
 - **Causal or encoder**: `architectures` naming a `CausalLM` / `LMHeadModel`
   head is a decoder; the BERT family and `ForMaskedLM` heads are encoders.
   `LoadOptions::bidirectional` runs a decoder as an encoder (LLM2Vec).
+
+### GGUF
+
+A GGUF file's metadata stands in for `config.json` (`<arch>.embedding_length`,
+`.attention.head_count_kv`, `.rope.freq_base`, `.attn_logit_softcapping`, ...,
+the vocabulary from `tokenizer.ggml.tokens`), and llama.cpp's tensor names
+map back to the Hugging Face ones (`blk.N.attn_q` → `self_attn.q_proj`,
+`ffn_norm` → the MLP's input norm, or Gemma's `pre_feedforward_layernorm`,
+`post_ffw_norm` → `post_feedforward_layernorm`, Phi-3's fused `ffn_up`); from
+there the reader is the same. What llama.cpp's converter changed is undone or
+kept: Gemma's gains already carry the `+ 1`; "llama"-architecture files
+(LLaMA, Mistral) store q/k rows already in interleaved RoPE order, so only the
+others are permuted; Llama 3's frequency scaling comes from `rope_freqs`.
+Quantized matmul weights (Q4_K / Q6_K / Q8_0) keep their dtype (row
+permutations and fused-projection slices move whole quant blocks on the host)
+and run through the fused-dequant matmuls; the embedding table and norm gains
+are dequantized at load. A tensor the map does not know refuses the load.
 
 Refused at load, with the reason: GPT-NeoX / Falcon / BLOOM / GPT-J / Phi-1/2
 (QKV fused per head, parallel residuals, partial rotary), partial rotary
@@ -82,17 +106,21 @@ all agree on the full 16-token greedy continuation:
 | smollm2-360m | LLaMA | 0.015 |
 | bert-base-uncased | BERT encoder (post-norm, token types) | hidden 0.011 at \|h\| 6 |
 
-## Against brolm's own implementations
+Qwen3-0.6B gives the same 16 greedy tokens from its safetensors, BF16 GGUF and
+Q8_0 GGUF.
 
-`brolm_bench_hf_vs_native <dir> gemma2|qwen3|llm2vec` runs one checkpoint
-through both, on the same ids (RTX 4090, 128-token prompt, 64 decoded):
+## Speed
 
-| model | generic | native | |
-|---|---|---|---|
-| gemma-2-2b | prefill 12.89 ms, decode 6.68 ms/token | 12.87 ms, 7.65 ms/token | greedy 16/16 agree; the native Gemma-2 has no captured decode step |
-| Qwen3-0.6B | prefill 5.58 ms, decode 2.07 ms/token | 5.42 ms, 2.13 ms/token | greedy 16/16 agree |
-| llm2vec-llama3-8b (encode) | 31.5 ms | 31.4 ms | hidden within 0.06 at \|h\| 32 |
+`brolm_hf bench`, RTX 4090, 128-token prompt:
 
-The generic path builds the same op sequence a hand-written decoder of these
-families does, so it runs at the same speed; what a direct implementation
-buys is whatever its model has that the reader does not place.
+| checkpoint | prefill | decode |
+|---|---|---|
+| gemma-2-2b (safetensors) | 12.9 ms | 6.68 ms/token |
+| Qwen3-0.6B (safetensors) | 5.6 ms | 2.07 ms/token |
+| Qwen3-0.6B Q8_0 (GGUF) | 8.4 ms | 1.49 ms/token |
+| Mistral-Small-3.1-24B Q4_K_M (GGUF) | 76.8 ms | 16.7 ms/token (~14 GB of weights a token: 85% of DRAM bandwidth) |
+
+The reader builds the op sequence a hand-written decoder of these families
+would, so a direct implementation buys no speed; it buys whatever its model
+has that the reader does not place (M-RoPE and hybrid attention: Qwen3-VL and
+Qwen3.5 have their own decoders).

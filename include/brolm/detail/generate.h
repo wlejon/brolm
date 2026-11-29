@@ -11,9 +11,6 @@
 // is templated over the model type and lives here once. The per-family headers
 // (qwen_generate.h, mistral3_generate.h) are thin re-exports that bind these to
 // their concrete model + tokenizer.
-//
-// This mirrors the dense_decoder.h extraction: the math/wiring is shared in
-// detail/, the public per-model classes are thin wrappers.
 
 #include "brolm/sampler.h"
 #include "brolm/grammar.h"

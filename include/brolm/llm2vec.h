@@ -7,12 +7,9 @@
 // LLM2Vec (McGill-NLP) converts a causal decoder into a sentence/token encoder
 // with exactly one architectural change — attention runs BIDIRECTIONAL (the
 // causal mask is dropped) — plus weights fine-tuned for that regime (MNTP +
-// supervised LoRA). Everything else is the shared brolm::detail::DenseDecoder:
-// the same dense GQA / SwiGLU / plain-1-D-RoPE / RMSNorm stack as Mistral 3 and
-// Qwen3, with per-head QK-norm DISABLED. This class is a thin wrapper that owns
-// the typed Config and a DenseDecoder and drives its bidirectional, cacheless
-// forward_encode() readout; the layer math and weight load live in
-// dense_decoder.{h,cpp}.
+// supervised LoRA). Everything else is the LLaMA stack, which this class runs
+// as brolm::hf::Model (the generic decoder, see hf.h) loaded bidirectional:
+// it owns the typed Config and drives the model's cacheless encode().
 //
 // The reference checkpoint is LLM2Vec over Meta-Llama-3-8B-Instruct
 // (McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp + the -supervised adapter):
@@ -27,7 +24,9 @@
 // `model.norm.weight`); pass a `prefix` to rebase. The encoder never runs an
 // lm_head, so `lm_head.weight` is optional in the checkpoint.
 
-#include "brolm/detail/dense_decoder.h"
+#include "brolm/hf.h"
+
+#include <memory>
 #include "brotensor/tensor.h"
 
 #include <cstdint>
@@ -108,7 +107,7 @@ public:
 
 private:
     Config cfg_;
-    brolm::detail::DenseDecoder core_;
+    std::unique_ptr<brolm::hf::Model> core_;
 };
 
 }  // namespace brolm::llm2vec

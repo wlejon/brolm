@@ -141,9 +141,10 @@ Gemma2Config Gemma2Config::from_gguf(const gg::File& f) {
     } else {
         cfg.head_dim = cfg.hidden_size / cfg.num_attention_heads;
     }
-    // gguf does not carry query_pre_attn_scalar; the 2B/9B invariant is
-    // query_pre_attn_scalar == head_dim (validate() enforces it).
-    cfg.query_pre_attn_scalar = static_cast<float>(cfg.head_dim);
+    // gguf does not carry query_pre_attn_scalar: llama.cpp scales the 27B's
+    // (46 layers) queries by hidden / heads, the others' by head_dim.
+    cfg.query_pre_attn_scalar = static_cast<float>(
+        cfg.num_hidden_layers == 46 ? cfg.hidden_size / cfg.num_attention_heads : cfg.head_dim);
 
     if (const auto* v = f.find_meta("gemma2.attention.layer_norm_rms_epsilon")) {
         cfg.rms_norm_eps = meta_as_f32(*v, "gemma2.attention.layer_norm_rms_epsilon");
@@ -197,16 +198,7 @@ void Gemma2Config::validate() const {
     if (head_dim % 2 != 0) {
         fail("head_dim must be even (RoPE rotates dimension pairs)");
     }
-    // brotensor::flash_attention_decode applies the 1/sqrt(head_dim) score
-    // scale internally; that matches the model only when query_pre_attn_scalar
-    // equals head_dim (gemma-2-2b/9b). Reject the 27B's distinct scalar rather
-    // than silently mis-scale.
-    if (static_cast<int>(query_pre_attn_scalar) != head_dim) {
-        fail("query_pre_attn_scalar (" +
-             std::to_string(static_cast<int>(query_pre_attn_scalar)) +
-             ") != head_dim (" + std::to_string(head_dim) +
-             "); attention scale path supports only the head_dim-scalar case");
-    }
+    if (query_pre_attn_scalar <= 0.0f) fail("query_pre_attn_scalar must be positive");
 }
 
 }  // namespace brolm::gemma

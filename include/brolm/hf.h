@@ -25,6 +25,18 @@
 // (an unknown tensor role, partial rotary, an unsupported rope_scaling) is
 // refused at load with what it could not place.
 
+//
+// GGUF checkpoints run the same way: the config comes from the file's
+// metadata (`<arch>.embedding_length`, ...), llama.cpp's tensor names
+// (`blk.N.attn_q`, `ffn_norm`, ...) map back to the Hugging Face ones, and
+// quantized weights (Q4_K / Q6_K / Q8_0) keep their on-disk dtype and run
+// through the fused-dequant matmuls; tensors whose op has no quantized
+// kernel (the embedding lookup, norm gains) are dequantized at load.
+//
+// brolm's named decoders (qwen::Qwen3Model, mistral3::TextModel,
+// gemma::Gemma2Model, llm2vec::Encoder) are this model behind their typed
+// configs.
+
 #include "brotensor/tensor.h"
 
 #include <atomic>
@@ -32,6 +44,9 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+namespace brotensor::safetensors { class File; }
+namespace brotensor::gguf { class File; }
 
 namespace brolm::hf {
 
@@ -99,9 +114,21 @@ struct LoadOptions {
 
 class Model {
 public:
-    // Reads `dir`/config.json and every *.safetensors under `dir`. Throws
+    // `path` is a directory holding config.json and *.safetensors, a .gguf
+    // file, or a directory holding one .gguf model (shards included). Throws
     // std::runtime_error with what could not be placed.
-    static std::unique_ptr<Model> load(const std::string& dir, const LoadOptions& opts = {});
+    static std::unique_ptr<Model> load(const std::string& path, const LoadOptions& opts = {});
+
+    // Safetensors shards the caller owns (read during the call only), with
+    // config.json's text. Only tensors under `prefix` are seen, with the
+    // prefix taken off ("language_model." of a VL checkpoint).
+    static std::unique_ptr<Model> load(const std::vector<const brotensor::safetensors::File*>& shards,
+                                       const std::string& config_json, const std::string& prefix = "",
+                                       const LoadOptions& opts = {});
+
+    // GGUF shards the caller owns; the config is the first shard's metadata.
+    static std::unique_ptr<Model> load(const std::vector<const brotensor::gguf::File*>& shards,
+                                       const LoadOptions& opts = {});
     ~Model();
 
     const Arch& arch() const;
@@ -112,10 +139,20 @@ public:
     void allocate_cache(int max_seq_len);
     void reset_cache();
     int cache_len() const;
+    // Rolls the cache back to `len` (0 <= len <= cache_len): the next forward
+    // appends at `len`, positions restarting there (speculative drafts).
+    void truncate_cache(int len);
     // Appends L tokens and writes `logits` := (1, vocab) for the last one.
     void forward_last(const int32_t* ids, int L, brotensor::Tensor& logits);
-    // Appends L tokens and writes `logits` := (L, vocab).
-    void forward(const int32_t* ids, int L, brotensor::Tensor& logits);
+    // Appends L tokens and writes `logits` := (L, vocab). `hidden`, when
+    // given, receives the (L, hidden) final hidden states (the lm_head input).
+    void forward(const int32_t* ids, int L, brotensor::Tensor& logits, brotensor::Tensor* hidden = nullptr);
+    // The raw embedding rows of `ids` (no embedding scale, no positions):
+    // `out` := (L, hidden). forward(ids) == forward_embeds(embed_tokens(ids)),
+    // so a caller can splice other rows (image tokens) in between.
+    void embed_tokens(const int32_t* ids, int L, brotensor::Tensor& out);
+    void forward_embeds(const brotensor::Tensor& embeds, int L, brotensor::Tensor& logits,
+                        brotensor::Tensor* hidden = nullptr);
 
     // ── encoding ──
     // `hidden` := (L, hidden) final hidden states (after the final norm when

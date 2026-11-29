@@ -15,7 +15,7 @@
 // Field naming follows the HF JSON keys verbatim where possible. Defaults match
 // the real Mistral-Small-3.1-24B-Instruct-2503 config.json. The Vision section
 // is parsed in full now but only consumed once the Pixtral tower lands; the
-// Text section drives the brolm::detail::DenseDecoder text backbone today.
+// Text section configures the text backbone (mistral3::TextModel).
 //
 // Key text-arch facts (verified against the real config.json): hidden 5120,
 // intermediate 32768, 40 layers, 32 q / 8 kv heads (GQA 4:1), head_dim 128,
@@ -49,14 +49,10 @@ struct Mistral3Config {
         // it false too.
         bool  tie_word_embeddings   = false;
         int   max_position_embeddings = 131072;
-        // `sliding_window: null` in the real config → full causal attention.
-        // Carried so a future windowed Mistral (e.g. 0.3) can set it; unused
-        // by the decoder today.
+        // `sliding_window: null` in the real config → full causal attention;
+        // a window, when set, applies to every layer.
         bool  has_sliding_window    = false;
         int   sliding_window        = 0;
-
-        // Multi-device pipeline parallelism (empty = default single-device).
-        std::vector<brotensor::Device> pipeline_devices;
     } text;
 
     // ── vision_config (Pixtral ViT tower) ───────────────────────────────────
