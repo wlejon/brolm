@@ -68,6 +68,7 @@ inference is checked on hardware that has the weights.
 | `brolm/nllb.h`, `nllb_config.h`, `tokenizer_nllb.h` | NLLB-200 encoder-decoder translation |
 | `brolm/modernbert.h`, `modernbert_config.h` | ModernBERT encoder |
 | `brolm/laya*.h` | Laya decision model on ModernBERT: choice / score / yes-no questions, a request scheduler packing concurrent callers into one forward per device, and soft-token gradients |
+| `brolm/hf.h` | Any Hugging Face transformer checkpoint (`config.json` + safetensors) with no model-specific code — see [docs/hf.md](docs/hf.md) |
 | `brolm/sampler.h`, `brolm/grammar.h`, `brolm/grammar_jit.h` | Samplers and penalties (min-p, DRY, repetition); regex/grammar-constrained decoding with DFA logit masks, JIT-compiled through brass |
 | `brolm/alignment_adapter.h` | Trainable adapter: LLM hidden states → diffusion-conditioning tensors |
 | `brolm/api.h` | The bronze JavaScript binding (`bro.lm`) |

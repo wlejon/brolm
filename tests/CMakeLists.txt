@@ -42,6 +42,11 @@ brolm_add_test(brolm_test_whisper_tokenizer test_whisper_tokenizer.cpp)
 brolm_add_test(brolm_test_clip           test_clip.cpp)
 brolm_add_test(brolm_test_t5             test_t5.cpp)
 brolm_add_test(brolm_test_llm2vec        test_llm2vec.cpp)
+# brolm::hf against transformers fp32 (tests/ref/gen_hf_models.py writes
+# tests/ref/hf_models.json); checkpoints under <repo>/weights/hf, skipped
+# when absent.
+brolm_add_test(brolm_test_hf             test_hf.cpp)
+target_compile_definitions(brolm_test_hf PRIVATE BROLM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 brolm_add_test(brolm_test_quantize_t5    test_quantize_t5.cpp)
 brolm_add_test(brolm_test_clip_image     test_clip_image.cpp)
 brolm_add_test(brolm_test_clip_score     test_clip_score.cpp)

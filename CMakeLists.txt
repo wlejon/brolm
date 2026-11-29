@@ -152,6 +152,7 @@ target_sources(brolm PRIVATE
     src/clip.cpp
     src/t5.cpp
     src/llm2vec.cpp
+    src/hf.cpp
     src/qwen.cpp
     src/qwen_generate.cpp
     src/clip_image.cpp

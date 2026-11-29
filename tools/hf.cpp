@@ -1,0 +1,177 @@
+// brolm_hf — run a Hugging Face checkpoint through brolm::hf, with no
+// model-specific code.
+//
+//   brolm_hf describe <dir>
+//       What the reader made of the checkpoint.
+//   brolm_hf generate <dir> --ids 1,2,3 [--new N]
+//       Greedy continuation of the token ids; prints the new ids.
+//   brolm_hf bench <dir> [--prompt N] [--new N] [--reps R]
+//       Prefill and decode timing over synthetic ids.
+//   brolm_hf encode <dir> --ids 1,2,3 | --ids-file ids.i32 [--out file.f32] [--bidirectional]
+//       Final hidden states (L x hidden, FP32).
+
+#include "brolm/hf.h"
+#include "brolm/detail/generate.h"
+
+#include "brotensor/ops.h"
+#include "brotensor/runtime.h"
+#include "brotensor/tensor.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace bt = brotensor;
+using clk = std::chrono::steady_clock;
+
+namespace {
+
+double ms_since(clk::time_point t0) {
+    return std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+}
+
+std::vector<int32_t> parse_ids(const std::string& s) {
+    std::vector<int32_t> ids;
+    std::stringstream ss(s);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        if (!tok.empty()) ids.push_back(static_cast<int32_t>(std::stol(tok)));
+    }
+    return ids;
+}
+
+std::vector<float> to_host_f32(const bt::Tensor& t) {
+    bt::Tensor f;
+    bt::cast(t, f, bt::Dtype::FP32);
+    bt::Tensor h = f.to(bt::Device::CPU);
+    const float* p = h.host_f32();
+    return std::vector<float>(p, p + h.size());
+}
+
+int run(int argc, char** argv) {
+    if (argc < 3) {
+        std::fprintf(stderr,
+                     "usage: brolm_hf describe|generate|bench|encode <dir> [--ids a,b,c] [--new N] "
+                     "[--prompt N] [--reps R] [--out file] [--bidirectional] [--bf16]\n");
+        return 2;
+    }
+    const std::string cmd = argv[1];
+    const std::string dir = argv[2];
+    std::string ids_s, out;
+    int new_tokens = 32, prompt = 128, reps = 3;
+    brolm::hf::LoadOptions opts;
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error(a + " needs a value");
+            return argv[++i];
+        };
+        if (a == "--ids") ids_s = next();
+        else if (a == "--ids-file") {
+            std::ifstream f(next(), std::ios::binary);
+            int32_t v;
+            while (f.read(reinterpret_cast<char*>(&v), sizeof v)) ids_s += std::to_string(v) + ",";
+        }
+        else if (a == "--new") new_tokens = std::stoi(next());
+        else if (a == "--prompt") prompt = std::stoi(next());
+        else if (a == "--reps") reps = std::stoi(next());
+        else if (a == "--out") out = next();
+        else if (a == "--bidirectional") opts.bidirectional = true;
+        else if (a == "--bf16") opts.bf16 = true;
+        else throw std::runtime_error("unknown option " + a);
+    }
+
+    auto t0 = clk::now();
+    auto model = brolm::hf::Model::load(dir, opts);
+    const double load_ms = ms_since(t0);
+    const brolm::hf::Arch& a = model->arch();
+    std::printf("%s", a.describe().c_str());
+    std::printf("load %.0f ms\n", load_ms);
+    if (cmd == "describe") return 0;
+
+    if (cmd == "encode") {
+        const std::vector<int32_t> ids = parse_ids(ids_s);
+        if (ids.empty()) throw std::runtime_error("encode needs --ids");
+        bt::Tensor hidden;
+        model->encode(ids.data(), static_cast<int>(ids.size()), hidden);
+        const std::vector<float> h = to_host_f32(hidden);
+        std::printf("hidden (%d x %d): [0..4] %.5f %.5f %.5f %.5f\n", hidden.rows, hidden.cols, h[0], h[1], h[2],
+                    h[3]);
+        if (!out.empty()) {
+            std::ofstream f(out, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(h.data()), static_cast<std::streamsize>(h.size() * sizeof(float)));
+        }
+        return 0;
+    }
+
+    if (cmd == "generate") {
+        const std::vector<int32_t> ids = parse_ids(ids_s);
+        if (ids.empty()) throw std::runtime_error("generate needs --ids");
+        brolm::detail::GenerateOptions g;
+        g.max_new_tokens = new_tokens;
+        g.stop_on_eos = false;
+        g.sampling.temperature = 0.0f;
+        t0 = clk::now();
+        const std::vector<int32_t> got = brolm::detail::generate(*model, ids, -1, g);
+        const double ms = ms_since(t0);
+        std::printf("generated:");
+        for (int32_t id : got) std::printf(" %d", id);
+        std::printf("\n%.1f ms (%.2f ms/token)\n", ms, ms / static_cast<double>(got.size()));
+        return 0;
+    }
+
+    if (cmd == "bench") {
+        std::vector<int32_t> ids(static_cast<std::size_t>(prompt));
+        for (int i = 0; i < prompt; ++i) ids[static_cast<std::size_t>(i)] = 1000 + (i * 7919) % 20000;
+        if (!a.causal) {
+            bt::Tensor hidden;
+            double best = 1e30;
+            for (int r = 0; r < reps + 1; ++r) {
+                t0 = clk::now();
+                model->encode(ids.data(), prompt, hidden);
+                bt::sync_all();
+                if (r > 0) best = std::min(best, ms_since(t0));
+            }
+            std::printf("encode %d tokens: %.2f ms\n", prompt, best);
+            return 0;
+        }
+        double best_pre = 1e30, best_dec = 1e30;
+        bt::Tensor logits;
+        for (int r = 0; r < reps + 1; ++r) {
+            model->allocate_cache(prompt + new_tokens + 1);
+            t0 = clk::now();
+            model->forward_last(ids.data(), prompt, logits);
+            bt::sync_all();
+            const double pre = ms_since(t0);
+            int32_t tok = 1234;
+            t0 = clk::now();
+            for (int s = 0; s < new_tokens; ++s) model->forward_last(&tok, 1, logits);
+            bt::sync_all();
+            const double dec = ms_since(t0) / new_tokens;
+            if (r > 0) {
+                best_pre = std::min(best_pre, pre);
+                best_dec = std::min(best_dec, dec);
+            }
+        }
+        std::printf("prefill %d tokens: %.2f ms; decode: %.3f ms/token\n", prompt, best_pre, best_dec);
+        return 0;
+    }
+    throw std::runtime_error("unknown command " + cmd);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "brolm_hf: %s\n", e.what());
+        return 1;
+    }
+}
