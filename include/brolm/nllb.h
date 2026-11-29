@@ -91,17 +91,20 @@ private:
     brotensor::Tensor ids_dev_, x_, n_, attn_, h1_, ff_out_;
 };
 
-// Per-hypothesis self-attention KV cache for incremental decoding. Holds one
-// pair of (max_len, d_model) K/V caches per decoder layer plus the number of
-// tokens already consumed. Created by Decoder::make_state, advanced one row per
-// Decoder::decode_step, and deep-copied (valid prefix only) by
-// Decoder::clone_state when a beam branches. The cross-attention K/V are NOT
-// here — those are source-fixed and live on the Decoder (set_encoder_memory).
-struct DecoderState {
-    std::vector<brotensor::Tensor> k_self;   // [decoder_layers] (max_len, D)
-    std::vector<brotensor::Tensor> v_self;   // [decoder_layers] (max_len, D)
-    int len = 0;        // tokens consumed so far (valid cache rows)
-    int max_len = 0;    // cache capacity
+// Self-attention KV caches of up to `beams` hypotheses decoding in step (they
+// all hold the same number of tokens): per decoder layer one
+// (beams * max_len, d_model) K and V cache, hypothesis b's rows starting at
+// b * max_len. Created by Decoder::make_beam_state, advanced one row per
+// hypothesis by Decoder::decode_beams, re-parented by Decoder::reorder_beams
+// when beam search keeps some hypotheses' children and drops others. The
+// cross-attention K/V are NOT here — those are source-fixed and live on the
+// Decoder (set_encoder_memory).
+struct BeamState {
+    std::vector<brotensor::Tensor> k_self, v_self;   // [decoder_layers]
+    std::vector<brotensor::Tensor> k_next, v_next;   // reorder_beams' targets
+    int beams = 0;      // hypotheses the caches hold
+    int len = 0;        // tokens consumed so far (valid cache rows per hypothesis)
+    int max_len = 0;    // cache capacity per hypothesis
 };
 
 // Decoder: causal self-attention + cross-attention over the encoder memory +
@@ -112,9 +115,10 @@ struct DecoderState {
 // Two decode paths share the same weights:
 //   - forward_logits(): recomputes the whole prefix each call. Stateless and
 //     backend-trivial; used by tests and as the reference.
-//   - make_state()/decode_step(): a growing self-attention KV cache that
-//     consumes one token per call (O(1) projections/FFN per step instead of
-//     O(T)). beam_search() uses this; clone_state() forks a beam's cache.
+//   - make_beam_state()/decode_beams(): growing self-attention KV caches, every
+//     hypothesis of a beam consuming one token per call as one batch (the
+//     weights are read once per step for all of them). beam_search() uses
+//     this; reorder_beams() re-parents the caches between steps.
 class Decoder {
 public:
     explicit Decoder(const NllbConfig& cfg);
@@ -142,21 +146,22 @@ public:
     void forward_logits(const std::int32_t* dec_ids, int T,
                         brotensor::Tensor& logits);
 
-    // Allocate an empty decode state with self-attention caches sized for up to
-    // `max_len` total decoder tokens (start prefix + generated).
-    DecoderState make_state(int max_len) const;
+    // Allocate empty caches for `beams` hypotheses of up to `max_len` decoder
+    // tokens each (start prefix + generated).
+    BeamState make_beam_state(int beams, int max_len) const;
 
-    // Deep-copy a decode state's valid cache prefix into a fresh state of the
-    // same capacity — used when a beam forks into multiple children.
-    DecoderState clone_state(const DecoderState& src) const;
+    // Hypotheses 0..n-1 each consume one token (`tokens`, host, n entries):
+    // append its self-attention K/V to that hypothesis's caches, run the
+    // decoder over the n rows (self-attention over each one's cache,
+    // cross-attention over the encoder memory, ReLU FFN, tied lm_head) and
+    // write `logits` := (n, vocab_size), row b predicting the token after
+    // hypothesis b. Advances state.len by 1. set_encoder_memory() must have run.
+    void decode_beams(BeamState& state, const std::int32_t* tokens, int n,
+                      brotensor::Tensor& logits);
 
-    // Consume one token: append its self-attention K/V to the state's caches,
-    // run the decoder over just that row (self-attn over the cache, cross-attn
-    // over the encoder memory, ReLU FFN, tied lm_head), and write the
-    // (1, vocab_size) logits for the NEXT token. Advances state.len by 1.
-    // set_encoder_memory() must have run.
-    void decode_step(DecoderState& state, std::int32_t token,
-                     brotensor::Tensor& logits);
+    // Hypothesis b continues from the cache of hypothesis parent[b] (for b <
+    // parent.size(); a parent may be taken by several, or by none).
+    void reorder_beams(BeamState& state, const std::vector<int>& parent) const;
 
     const NllbConfig& config() const { return cfg_; }
 
@@ -183,7 +188,7 @@ private:
     int enc_len_ = 0;
 
     // Per-call scratch.
-    brotensor::Tensor ids_dev_, x_, xln_, Q_, K_, V_, attn_, proj_, h1_, xn_;
+    brotensor::Tensor ids_dev_, x_, xln_, Q_, K_, V_, attn_, proj_, h1_, xn_, head_;
 };
 
 // Beam-search decoding options. Defaults follow common NLLB practice

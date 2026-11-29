@@ -10,8 +10,10 @@
 #include "brotensor/tensor.h"
 
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace brolm::nllb {
 
@@ -203,88 +205,110 @@ void Decoder::forward_logits(const std::int32_t* dec_ids, int T,
 
 // ─── incremental (KV-cached) decode ──────────────────────────────────────────
 
-DecoderState Decoder::make_state(int max_len) const {
-    if (max_len <= 0) fail("make_state: max_len must be positive");
+BeamState Decoder::make_beam_state(int beams, int max_len) const {
+    if (beams <= 0 || max_len <= 0) fail("make_beam_state: beams and max_len must be positive");
     const int D = cfg_.d_model;
     const int n = cfg_.decoder_layers;
     const bt::Dtype dt = brolm::compute_dtype();
+    const bt::Device dev = bt::default_device();
 
-    DecoderState s;
-    s.k_self.reserve(static_cast<std::size_t>(n));
-    s.v_self.reserve(static_cast<std::size_t>(n));
+    BeamState s;
     for (int l = 0; l < n; ++l) {
-        s.k_self.push_back(bt::Tensor::empty_on(bt::default_device(), max_len, D, dt));
-        s.v_self.push_back(bt::Tensor::empty_on(bt::default_device(), max_len, D, dt));
+        s.k_self.push_back(bt::Tensor::empty_on(dev, beams * max_len, D, dt));
+        s.v_self.push_back(bt::Tensor::empty_on(dev, beams * max_len, D, dt));
+        s.k_next.push_back(bt::Tensor::empty_on(dev, beams * max_len, D, dt));
+        s.v_next.push_back(bt::Tensor::empty_on(dev, beams * max_len, D, dt));
     }
+    s.beams = beams;
     s.len = 0;
     s.max_len = max_len;
     return s;
 }
 
-DecoderState Decoder::clone_state(const DecoderState& src) const {
-    DecoderState s = make_state(src.max_len);
-    const int D = cfg_.d_model;
-    const bt::Dtype dt = brolm::compute_dtype();
-    // Copy only the valid prefix [0, src.len) — a full (max_len, D) copy would
-    // move capacity that no step has written yet. kv_cache_append over a view of
-    // the source prefix lands it at rows [0, len) of the fresh caches.
-    for (std::size_t l = 0; l < src.k_self.size(); ++l) {
-        if (src.len > 0) {
-            bt::Tensor ksrc = bt::Tensor::view(
-                src.k_self[l].device, src.k_self[l].data, src.len, D, dt);
-            bt::Tensor vsrc = bt::Tensor::view(
-                src.v_self[l].device, src.v_self[l].data, src.len, D, dt);
-            bt::kv_cache_append(ksrc, vsrc, /*cur_len=*/0, s.k_self[l], s.v_self[l]);
-        }
+void Decoder::reorder_beams(BeamState& state, const std::vector<int>& parent) const {
+    if (static_cast<int>(parent.size()) > state.beams) fail("reorder_beams: more hypotheses than beams");
+    bool identity = true;
+    for (std::size_t b = 0; b < parent.size(); ++b) {
+        if (parent[b] < 0 || parent[b] >= state.beams) fail("reorder_beams: parent out of range");
+        identity = identity && parent[b] == static_cast<int>(b);
     }
-    s.len = src.len;
-    return s;
+    if (identity || state.len == 0) return;
+    // Only the valid rows [0, len) of each hypothesis move.
+    const int D = cfg_.d_model;
+    const int block = state.max_len * D;
+    for (std::size_t l = 0; l < state.k_self.size(); ++l) {
+        for (std::size_t b = 0; b < parent.size(); ++b) {
+            bt::copy_d2d(state.k_self[l], parent[b] * block, state.k_next[l], static_cast<int>(b) * block,
+                         state.len * D);
+            bt::copy_d2d(state.v_self[l], parent[b] * block, state.v_next[l], static_cast<int>(b) * block,
+                         state.len * D);
+        }
+        std::swap(state.k_self[l], state.k_next[l]);
+        std::swap(state.v_self[l], state.v_next[l]);
+    }
 }
 
-void Decoder::decode_step(DecoderState& state, std::int32_t token,
-                          bt::Tensor& logits) {
-    if (token_embed_.size() == 0) fail("decode_step: weights not loaded");
-    if (enc_len_ == 0) fail("decode_step: set_encoder_memory not called");
-    if (state.len >= state.max_len) fail("decode_step: cache capacity exceeded");
+void Decoder::decode_beams(BeamState& state, const std::int32_t* tokens, int n,
+                           bt::Tensor& logits) {
+    if (token_embed_.size() == 0) fail("decode_beams: weights not loaded");
+    if (enc_len_ == 0) fail("decode_beams: set_encoder_memory not called");
+    if (state.len >= state.max_len) fail("decode_beams: cache capacity exceeded");
+    if (n <= 0 || n > state.beams) fail("decode_beams: n must be in [1, beams]");
     if (static_cast<int>(state.k_self.size()) != cfg_.decoder_layers)
-        fail("decode_step: state not from this decoder");
+        fail("decode_beams: state not from this decoder");
 
     const int D = cfg_.d_model;
     const int H = cfg_.decoder_attention_heads;
     const float eps = cfg_.layer_norm_eps;
-    const int pos = state.len;        // 0-based position of this token
+    const int pos = state.len;        // 0-based position of these tokens
     const int valid = pos + 1;        // cache rows live after the append
+    const int block = state.max_len * D;
+    const bt::Dtype dt = brolm::compute_dtype();
+    const std::size_t es = static_cast<std::size_t>(bt::dtype_size_bytes(dt));
 
-    // Embedding * sqrt(d_model) + the sinusoidal position for this one token.
-    ids_dev_ = detail::upload_ids(&token, 1);
+    // Embedding * sqrt(d_model) + the sinusoidal position (the same for every
+    // hypothesis: they are all `pos` tokens in).
+    ids_dev_ = detail::upload_ids(tokens, n);
     bt::embedding_lookup_forward(
-        token_embed_, static_cast<const std::int32_t*>(ids_dev_.data), 1, x_);
+        token_embed_, static_cast<const std::int32_t*>(ids_dev_.data), n, x_);
     x_ = x_.clone();
     if (cfg_.scale_embedding)
         bt::scale_inplace(x_, std::sqrt(static_cast<float>(D)));
     {
         bt::Tensor pos_emb =
             detail::sinusoidal_positions(1, D, cfg_.pad_token_id, /*past_len=*/pos);
-        bt::add_inplace(x_, pos_emb);
+        bt::add_row_bias_inplace(x_, pos_emb);
     }
+    attn_ = bt::Tensor::empty_on(x_.device, n, D, dt);
 
     for (int l = 0; l < cfg_.decoder_layers; ++l) {
         Layer& Lr = layers_[static_cast<std::size_t>(l)];
+        bt::Tensor& kc = state.k_self[static_cast<std::size_t>(l)];
+        bt::Tensor& vc = state.v_self[static_cast<std::size_t>(l)];
 
-        // causal self-attention over the growing cache
+        // causal self-attention, each hypothesis over its own cache
         brolm::detail::layernorm_batched(x_, Lr.sa_ln_w, Lr.sa_ln_b, xln_, eps);
         brolm::detail::linear_batched(Lr.sWq, &Lr.sbq, xln_, Q_);
         brolm::detail::linear_batched(Lr.sWk, &Lr.sbk, xln_, K_);
         brolm::detail::linear_batched(Lr.sWv, &Lr.sbv, xln_, V_);
-        bt::kv_cache_append(K_, V_, pos, state.k_self[static_cast<std::size_t>(l)],
-                            state.v_self[static_cast<std::size_t>(l)]);
-        bt::flash_attention_decode(Q_, state.k_self[static_cast<std::size_t>(l)],
-                                   state.v_self[static_cast<std::size_t>(l)],
-                                   valid, H, attn_);
+        bt::copy_d2d_strided(K_, 0, D, kc, pos * D, block, D, n);   // row b -> hypothesis b, row pos
+        bt::copy_d2d_strided(V_, 0, D, vc, pos * D, block, D, n);
+        for (int b = 0; b < n; ++b) {
+            const bt::Tensor qb = bt::Tensor::view(
+                Q_.device, static_cast<std::uint8_t*>(Q_.data) + static_cast<std::size_t>(b) * D * es, 1, D, dt);
+            const bt::Tensor kb = bt::Tensor::view(
+                kc.device, static_cast<std::uint8_t*>(kc.data) + static_cast<std::size_t>(b) * block * es,
+                state.max_len, D, dt);
+            const bt::Tensor vb = bt::Tensor::view(
+                vc.device, static_cast<std::uint8_t*>(vc.data) + static_cast<std::size_t>(b) * block * es,
+                state.max_len, D, dt);
+            bt::flash_attention_decode(qb, kb, vb, valid, H, head_);
+            bt::copy_d2d(head_, 0, attn_, b * D, D);
+        }
         brolm::detail::linear_batched(Lr.sWo, &Lr.sbo, attn_, proj_);
         bt::add_inplace(x_, proj_);
 
-        // cross-attention over the cached encoder K/V (single query row)
+        // cross-attention over the cached encoder K/V (one query row per hypothesis)
         brolm::detail::layernorm_batched(x_, Lr.ca_ln_w, Lr.ca_ln_b, xln_, eps);
         brolm::detail::linear_batched(Lr.cWq, &Lr.cbq, xln_, Q_);
         bt::flash_attention_forward(Q_, Lr.K_enc, Lr.V_enc, /*d_mask=*/nullptr,
@@ -301,10 +325,10 @@ void Decoder::decode_step(DecoderState& state, std::int32_t token,
     }
 
     brolm::detail::layernorm_batched(x_, dec_ln_w_, dec_ln_b_, xn_, eps);
-    // xn_ is a single (1, D) row — project straight through the tied lm_head.
+    // xn_ is n rows — straight through the tied lm_head (read once for all).
     brolm::detail::linear_batched(token_embed_, /*bias=*/nullptr, xn_, logits);
     if (final_logits_bias_.size() > 0)
-        bt::add_inplace(logits, final_logits_bias_);
+        bt::add_row_bias_inplace(logits, final_logits_bias_);
 
     state.len = valid;
 }

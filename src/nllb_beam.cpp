@@ -1,7 +1,6 @@
 #include "brolm/nllb.h"
 
-#include "brolm/detail/generate.h"
-
+#include "brotensor/ops.h"
 #include "brotensor/runtime.h"
 #include "brotensor/tensor.h"
 
@@ -22,8 +21,6 @@ namespace {
 struct Hypothesis {
     std::vector<std::int32_t> seq;
     double score = 0.0;              // cumulative log-prob
-    DecoderState state;             // self-attn cache after consuming `seq`
-    std::vector<float> next_logits; // logits predicting the token after `seq`
 };
 
 // One expansion candidate: parent beam index + the token to append.
@@ -33,26 +30,26 @@ struct Candidate {
     double score = 0.0;
 };
 
-// log(sum exp(logits)) over the whole vocabulary, numerically stable.
-double log_sum_exp(const std::vector<float>& logits) {
-    float m = -std::numeric_limits<float>::infinity();
-    for (float v : logits) m = std::max(m, v);
-    double s = 0.0;
-    for (float v : logits) s += std::exp(static_cast<double>(v - m));
-    return static_cast<double>(m) + std::log(s);
-}
-
-// Indices of the `k` largest logits (unordered among themselves is fine — the
-// caller re-scores). k is clamped to the vocab size.
-std::vector<int> top_k_indices(const std::vector<float>& logits, int k) {
-    const int n = static_cast<int>(logits.size());
-    k = std::min(k, n);
-    std::vector<int> idx(static_cast<std::size_t>(n));
-    for (int i = 0; i < n; ++i) idx[static_cast<std::size_t>(i)] = i;
-    std::nth_element(idx.begin(), idx.begin() + k, idx.end(),
-                     [&](int a, int b) { return logits[a] > logits[b]; });
-    idx.resize(static_cast<std::size_t>(k));
-    return idx;
+// The `k` most probable next tokens of each of the `n` rows of `logits`, as
+// (log-probability, token) on the host: softmax and top-k run on the device,
+// so only n * k pairs come back.
+void top_k_log_probs(const bt::Tensor& logits, int n, int k, std::vector<float>& logp,
+                     std::vector<std::int32_t>& tok) {
+    bt::Tensor p, vals, idx;
+    bt::cast(logits, p, bt::Dtype::FP32);
+    bt::softmax_rows_forward(p, p, n, p.cols);
+    bt::top_k_rows(p, k, vals, idx);
+    const bt::Tensor hv = vals.to(bt::Device::CPU);
+    const bt::Tensor hi = idx.to(bt::Device::CPU);
+    const std::size_t m = static_cast<std::size_t>(n) * static_cast<std::size_t>(k);
+    logp.resize(m);
+    tok.resize(m);
+    const float* v = hv.host_f32();
+    const auto* t = static_cast<const std::int32_t*>(hi.data);
+    for (std::size_t i = 0; i < m; ++i) {
+        logp[i] = std::log(v[i]);
+        tok[i] = t[i];
+    }
 }
 
 }  // namespace
@@ -68,42 +65,40 @@ std::vector<std::int32_t> beam_search(Decoder& dec,
 
     bt::Tensor logits;
 
-    // Prefill the forced prefix ([</s>, tgt_lang]) into one decode state; the
-    // last step's logits predict the first generated token.
-    Hypothesis h0;
-    h0.seq = start_ids;
-    h0.state = dec.make_state(max_len);
-    for (std::int32_t t : start_ids) dec.decode_step(h0.state, t, logits);
-    bt::sync_all();
-    h0.next_logits = brolm::detail::last_row_fp32(logits);
+    // Prefill the forced prefix ([</s>, tgt_lang]) into hypothesis 0; the last
+    // step's logits predict the first generated token.
+    BeamState st = dec.make_beam_state(beams, max_len);
+    for (std::int32_t t : start_ids) dec.decode_beams(st, &t, 1, logits);
 
-    std::vector<Hypothesis> active;
-    active.push_back(std::move(h0));
+    std::vector<Hypothesis> active(1);
+    active[0].seq = start_ids;
     std::vector<Hypothesis> finished;
+    std::vector<float> logp;
+    std::vector<std::int32_t> tok;
 
     for (int step = 0; step < max_new && !active.empty(); ++step) {
-        // Expand every active beam by its top-`beams` next tokens.
+        // Expand every active beam (row i of logits) by its top-`beams` next tokens.
+        const int n = static_cast<int>(active.size());
+        const int k = std::min(beams, logits.cols);
+        top_k_log_probs(logits, n, k, logp, tok);
         std::vector<Candidate> cand;
-        cand.reserve(active.size() * static_cast<std::size_t>(beams));
-        for (int i = 0; i < static_cast<int>(active.size()); ++i) {
-            const Hypothesis& h = active[static_cast<std::size_t>(i)];
-            const double lse = log_sum_exp(h.next_logits);
-            for (int t : top_k_indices(h.next_logits, beams)) {
-                cand.push_back({i, t,
-                    h.score + (static_cast<double>(
-                        h.next_logits[static_cast<std::size_t>(t)]) - lse)});
+        cand.reserve(static_cast<std::size_t>(n) * static_cast<std::size_t>(k));
+        for (int i = 0; i < n; ++i) {
+            for (int j = 0; j < k; ++j) {
+                const std::size_t o = static_cast<std::size_t>(i) * k + j;
+                cand.push_back({i, tok[o], active[static_cast<std::size_t>(i)].score + logp[o]});
             }
         }
-        std::sort(cand.begin(), cand.end(),
-                  [](const Candidate& a, const Candidate& b) {
-                      return a.score > b.score;
-                  });
+        std::stable_sort(cand.begin(), cand.end(),
+                         [](const Candidate& a, const Candidate& b) {
+                             return a.score > b.score;
+                         });
 
-        // Keep the best `beams` non-eos candidates as the next active set
-        // (cloning + advancing each one's cache); route eos-terminated
-        // candidates to the finished pool. Selection order matches the prior
-        // recompute beam search, so results are unchanged.
+        // Keep the best `beams` non-eos candidates as the next active set;
+        // route eos-terminated candidates to the finished pool.
         std::vector<Hypothesis> next_active;
+        std::vector<int> parent;
+        std::vector<std::int32_t> next_tok;
         for (const Candidate& c : cand) {
             std::vector<std::int32_t> seq =
                 active[static_cast<std::size_t>(c.parent)].seq;
@@ -117,15 +112,18 @@ std::vector<std::int32_t> beam_search(Decoder& dec,
             } else {
                 Hypothesis nh;
                 nh.score = c.score;
-                nh.state = dec.clone_state(
-                    active[static_cast<std::size_t>(c.parent)].state);
-                dec.decode_step(nh.state, c.token, logits);
-                bt::sync_all();
-                nh.next_logits = brolm::detail::last_row_fp32(logits);
                 nh.seq = std::move(seq);
                 next_active.push_back(std::move(nh));
+                parent.push_back(c.parent);
+                next_tok.push_back(c.token);
             }
             if (static_cast<int>(next_active.size()) >= beams) break;
+        }
+        // Each kept candidate continues its parent's cache with its token,
+        // all of them in one step.
+        if (!next_active.empty()) {
+            dec.reorder_beams(st, parent);
+            dec.decode_beams(st, next_tok.data(), static_cast<int>(next_tok.size()), logits);
         }
         active = std::move(next_active);
 
