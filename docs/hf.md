@@ -87,6 +87,10 @@ and the attention length are device-side values staged between replays
 (`flash_attention_decode_len`, or the masked kernel when soft-capping or a
 window needs it).
 
+A `Model` holds only weights. A sequence's KV cache, scratch and captured
+step live in a `State` (`make_state(max_len)`, then `forward(state, ...)`), so
+any number of streams run on one loaded model; the stateless-looking calls
+(`allocate_cache`, `forward`, ...) use the model's own state.
 `brolm::detail::generate` drives a loaded causal model (sampling, penalties,
 grammars).
 

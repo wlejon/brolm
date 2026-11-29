@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -124,13 +125,18 @@ struct Tensors {
     }
 };
 
-void add_safetensors(Tensors& t, const st::File& f, const std::string& prefix) {
+void add_safetensors(Tensors& t, const st::File& f, const std::string& prefix,
+                     const std::vector<std::string>& skip) {
     for (const auto& v : f.tensors()) {
         if (!starts_with(v.name, prefix)) continue;
+        std::string n = v.name.substr(prefix.size());
+        bool skipped = false;
+        for (const auto& s : skip) skipped |= starts_with(n, s);
+        if (skipped) continue;
         Entry e;
         e.sv = &v;
         e.shape = v.shape;
-        t.by_name.emplace(v.name.substr(prefix.size()), std::move(e));
+        t.by_name.emplace(std::move(n), std::move(e));
     }
 }
 
@@ -663,7 +669,6 @@ struct LayerW {
     Lin q, k, v, o;
     Norm q_norm, k_norm;
     Lin gate, up, down, fc1, fc2;
-    bt::Tensor K, V;  // cache
     int window = 0;
 };
 
@@ -870,7 +875,25 @@ struct GraphStep {
     int mask_len = -1;
 };
 
+// A sequence's KV cache, scratch and captured step.
+struct State::Impl {
+    std::vector<bt::Tensor> K, V;  // per layer (max_seq, n_kv * head_dim)
+    int max_seq = 0, cache_len = 0;
+    std::unique_ptr<GraphStep> graph;
+    bt::Tensor cos_step, sin_step;
+    bt::Tensor ids_dev, pos_idx, h, x, q, k, v, qn, kn, attn, proj, gate, up, tmp, logits;
+};
+
+State::State() : impl_(std::make_unique<Impl>()) {}
+State::~State() = default;
+State::State(State&&) noexcept = default;
+State& State::operator=(State&&) noexcept = default;
+int State::len() const { return impl_->cache_len; }
+int State::capacity() const { return impl_->max_seq; }
+
 struct Model::Impl {
+    using S = State::Impl;
+
     Arch a;
     bt::Dtype dt = bt::Dtype::FP32;
     bt::Device dev;
@@ -880,19 +903,20 @@ struct Model::Impl {
     std::vector<LayerW> layers;
     float q_scale = 1.0f;  // a query scale left to run time (its weights are quantized)
 
-    // rope tables over positions [0, rope_cap): (cap, head_dim / 2) FP32
+    // rope tables over positions [0, rope_cap): (cap, head_dim / 2) FP32.
+    // They grow under the lock; replaced tables stay alive, as another
+    // State's forward may be reading them.
     std::vector<float> inv_freq;
     bt::Tensor cos_all, sin_all;
+    std::vector<bt::Tensor> old_tables;
     int rope_cap = 0;
-
-    int max_seq = 0, cache_len = 0;
-    std::unique_ptr<GraphStep> graph;
-
-    // scratch
-    bt::Tensor ids_dev, pos_idx, h, x, q, k, v, qn, kn, attn, proj, gate, up, tmp, logits;
+    std::mutex rope_mu;
 
     void ensure_rope(int n) {
-        if (a.pos != PosKind::Rope || n <= rope_cap) return;
+        if (a.pos != PosKind::Rope) return;
+        std::lock_guard<std::mutex> lk(rope_mu);
+        if (n <= rope_cap) return;
+        n = std::max(n, 2 * rope_cap);
         const int half = a.head_dim / 2;
         std::vector<float> c(static_cast<std::size_t>(n) * half), s(c.size());
         for (int p = 0; p < n; ++p)
@@ -901,10 +925,13 @@ struct Model::Impl {
                 c[static_cast<std::size_t>(p) * half + i] = static_cast<float>(std::cos(ang));
                 s[static_cast<std::size_t>(p) * half + i] = static_cast<float>(std::sin(ang));
             }
+        if (cos_all.size()) {
+            old_tables.push_back(std::move(cos_all));
+            old_tables.push_back(std::move(sin_all));
+        }
         cos_all = bt::Tensor::from_host_on(dev, c.data(), n, half);
         sin_all = bt::Tensor::from_host_on(dev, s.data(), n, half);
         rope_cap = n;
-        graph.reset();  // its staged rows point into the old tables
     }
 
     void norm(const bt::Tensor& X, const Norm& n, bt::Tensor& Y) const {
@@ -936,22 +963,25 @@ struct Model::Impl {
     // How each forward finds positions and writes / reads the KV cache.
     enum class Mode { Prefill, Step, Encode };
 
-    // h holds the L embedded rows. Runs the stack; afterwards `x` holds the
-    // final hidden states (normed when the model has a final norm).
-    void stack(int L, Mode mode) {
+    // s.h holds the L embedded rows. Runs the stack; afterwards s.x holds
+    // the final hidden states (normed when the model has a final norm).
+    void stack(S& s, int L, Mode mode) {
         const int HD = a.head_dim;
         bt::Tensor cos_t, sin_t;
         if (a.pos == PosKind::Rope) {
             if (mode == Mode::Step) {
-                cos_t = cos_step; sin_t = sin_step;
+                cos_t = s.cos_step; sin_t = s.sin_step;
             } else {
-                const int off = mode == Mode::Prefill ? cache_len : 0;
+                const int off = mode == Mode::Prefill ? s.cache_len : 0;
                 ensure_rope(off + L);
+                std::lock_guard<std::mutex> lk(rope_mu);
                 cos_t = row_view(cos_all, off, L);
                 sin_t = row_view(sin_all, off, L);
             }
         }
 
+        bt::Tensor &h = s.h, &x = s.x, &tmp = s.tmp, &q = s.q, &k = s.k, &v = s.v, &attn = s.attn,
+                   &proj = s.proj, &gate = s.gate;
         bool x_ready = false;  // x already holds the next sublayer's normed input
         auto input = [&](const Norm& in) -> const bt::Tensor& {
             if (!in.present()) return h;
@@ -981,7 +1011,7 @@ struct Model::Impl {
         };
 
         for (std::size_t li = 0; li < layers.size(); ++li) {
-            LayerW& lw = layers[li];
+            const LayerW& lw = layers[li];
             const bt::Tensor& xin = input(lw.attn_in);
             lin(lw.q, xin, q);
             lin(lw.k, xin, k);
@@ -990,10 +1020,10 @@ struct Model::Impl {
             bt::Tensor* qa = &q;
             bt::Tensor* ka = &k;
             if (a.qk_norm) {
-                headnorm(q, a.n_q, lw.q_norm, qn);
-                headnorm(k, a.n_kv, lw.k_norm, kn);
-                qa = &qn;
-                ka = &kn;
+                headnorm(q, a.n_q, lw.q_norm, s.qn);
+                headnorm(k, a.n_kv, lw.k_norm, s.kn);
+                qa = &s.qn;
+                ka = &s.kn;
             }
             if (a.pos == PosKind::Rope) {
                 bt::rope_apply(*qa, cos_t, sin_t, HD, a.n_q, *qa);
@@ -1004,21 +1034,23 @@ struct Model::Impl {
                     bt::flash_attention_gqa_forward(*qa, *ka, v, nullptr, a.n_q, a.n_kv, false, attn);
                     break;
                 case Mode::Prefill:
-                    bt::kv_cache_append(*ka, v, cache_len, lw.K, lw.V);
-                    bt::flash_attention_decode(*qa, lw.K, lw.V, cache_len + L, a.n_q, a.n_kv, attn, a.attn_softcap,
-                                               lw.window);
+                    bt::kv_cache_append(*ka, v, s.cache_len, s.K[li], s.V[li]);
+                    bt::flash_attention_decode(*qa, s.K[li], s.V[li], s.cache_len + L, a.n_q, a.n_kv, attn,
+                                               a.attn_softcap, lw.window);
                     break;
-                case Mode::Step:
-                    bt::scatter_rows(*ka, graph->idx_row, lw.K);
-                    bt::scatter_rows(v, graph->idx_row, lw.V);
-                    if (graph->use_len) {
-                        bt::flash_attention_decode_len(*qa, lw.K, lw.V, static_cast<const int32_t*>(graph->d_len.data),
+                case Mode::Step: {
+                    const GraphStep& g = *s.graph;
+                    bt::scatter_rows(*ka, g.idx_row, s.K[li]);
+                    bt::scatter_rows(v, g.idx_row, s.V[li]);
+                    if (g.use_len) {
+                        bt::flash_attention_decode_len(*qa, s.K[li], s.V[li], static_cast<const int32_t*>(g.d_len.data),
                                                        a.n_q, a.n_kv, attn);
                     } else {
-                        bt::flash_attention_decode_masked(*qa, lw.K, lw.V, static_cast<const float*>(graph->mask.data),
+                        bt::flash_attention_decode_masked(*qa, s.K[li], s.V[li], static_cast<const float*>(g.mask.data),
                                                           a.n_q, a.n_kv, attn, a.attn_softcap, lw.window);
                     }
                     break;
+                }
             }
             lin(lw.o, attn, proj);
             finish(proj, lw.attn_out, lw.attn_res, &lw.mlp_in);
@@ -1026,9 +1058,9 @@ struct Model::Impl {
             const bt::Tensor& xm = input(lw.mlp_in);
             if (a.gated) {
                 lin(lw.gate, xm, gate);
-                lin(lw.up, xm, up);
+                lin(lw.up, xm, s.up);
                 act(gate);
-                bt::mul_inplace(gate, up);
+                bt::mul_inplace(gate, s.up);
                 lin(lw.down, gate, proj);
             } else {
                 lin(lw.fc1, xm, gate);
@@ -1044,35 +1076,36 @@ struct Model::Impl {
         }
     }
 
-    // h holds L raw embedding rows: scale them and add positions / token
+    // s.h holds L raw embedding rows: scale them and add positions / token
     // types / the embedding norm, positions from `pos0` (Step mode reads the
-    // position from graph->idx_pos).
-    void embed_finish(int L, Mode mode, int pos0) {
-        if (a.embed_scale != 1.0f) bt::scale_inplace(h, a.embed_scale);
+    // position from the graph's idx_pos).
+    void embed_finish(S& s, int L, Mode mode, int pos0) const {
+        if (a.embed_scale != 1.0f) bt::scale_inplace(s.h, a.embed_scale);
         if (a.pos == PosKind::Learned) {
             if (mode != Mode::Step) {
                 std::vector<int32_t> p(static_cast<std::size_t>(L));
                 for (int i = 0; i < L; ++i) p[static_cast<std::size_t>(i)] = pos0 + i + a.position_offset;
-                pos_idx = idx_tensor(p.data(), L, dev);
+                s.pos_idx = idx_tensor(p.data(), L, dev);
             }
-            bt::gather_rows(pos_embed, mode == Mode::Step ? graph->idx_pos : pos_idx, tmp);
-            bt::add_inplace(h, tmp);
+            bt::gather_rows(pos_embed, mode == Mode::Step ? s.graph->idx_pos : s.pos_idx, s.tmp);
+            bt::add_inplace(s.h, s.tmp);
         }
-        if (a.token_types) bt::add_row_bias_inplace(h, type_row);
+        if (a.token_types) bt::add_row_bias_inplace(s.h, type_row);
         if (a.embed_norm) {
-            norm(h, embed_norm, tmp);
-            std::swap(h, tmp);
+            norm(s.h, embed_norm, s.tmp);
+            std::swap(s.h, s.tmp);
         }
     }
 
-    void embed_rows(int L, Mode mode, int pos0) {
-        bt::embedding_lookup_forward(embed, static_cast<const int32_t*>(ids_dev.data), L, h);
-        embed_finish(L, mode, pos0);
+    void embed_rows(S& s, const int32_t* ids, int L, Mode mode, int pos0) const {
+        s.ids_dev = idx_tensor(ids, L, dev);
+        bt::embedding_lookup_forward(embed, static_cast<const int32_t*>(s.ids_dev.data), L, s.h);
+        embed_finish(s, L, mode, pos0);
     }
 
-    void head(bool last_only, bt::Tensor& out) {
-        const int L = x.rows;
-        const bt::Tensor src = last_only && L > 1 ? row_view(x, L - 1, 1) : x;
+    void head(S& s, bool last_only, bt::Tensor& out) const {
+        const int L = s.x.rows;
+        const bt::Tensor src = last_only && L > 1 ? row_view(s.x, L - 1, 1) : s.x;
         brolm::detail::linear_batched(lm_head, nullptr, src, out);
         if (a.final_softcap > 0.0f) {
             bt::scale_inplace(out, 1.0f / a.final_softcap);
@@ -1081,28 +1114,31 @@ struct Model::Impl {
         }
     }
 
-    // A prefill over the L rows in h (already embedded): the stack, then
-    // the logits and the hidden states the caller asked for.
-    void prefill(int L, bool last_only, bt::Tensor& logits_out, bt::Tensor* hidden) {
+    void check_room(const S& s, int L) const {
         if (!a.causal) fail("forward: an encoder has no cache (use encode)");
-        if (cache_len + L > max_seq) fail("forward: the cache is full (allocate_cache first)");
-        stack(L, Mode::Prefill);
-        head(last_only, logits_out);
-        if (hidden) *hidden = x.clone();
-        cache_len += L;
+        if (L <= 0) fail("forward: L must be positive");
+        if (s.cache_len + L > s.max_seq) fail("forward: the cache is full (allocate_cache / make_state larger)");
+    }
+
+    // A prefill over the L rows in s.h (already embedded): the stack, then
+    // the logits and the hidden states the caller asked for.
+    void prefill(S& s, int L, bool last_only, bt::Tensor& logits_out, bt::Tensor* hidden) {
+        stack(s, L, Mode::Prefill);
+        head(s, last_only, logits_out);
+        if (hidden) *hidden = s.x.clone();
+        s.cache_len += L;
     }
 
     // ── the captured single-token step ──
-    bt::Tensor cos_step, sin_step;
-
-    bool step(int32_t token, bt::Tensor& out) {
+    bool step(S& s, int32_t token, bt::Tensor& out) {
         if (dev.type != bt::DeviceType::CUDA || !bt::graph_capture_available(dev)) return false;
-        const int pos = cache_len;
+        const int pos = s.cache_len;
         const int half = a.head_dim / 2;
-        if (!graph || graph->cap != max_seq) {
+        if (!s.graph || s.graph->cap != s.max_seq) {
             auto g = std::make_unique<GraphStep>();
-            g->cap = max_seq;
-            std::vector<int32_t> ramp(static_cast<std::size_t>(std::max(max_seq + a.position_offset + 1, a.vocab_size)));
+            g->cap = s.max_seq;
+            std::vector<int32_t> ramp(
+                static_cast<std::size_t>(std::max(s.max_seq + a.position_offset + 1, a.vocab_size)));
             for (std::size_t i = 0; i < ramp.size(); ++i) ramp[i] = static_cast<int32_t>(i);
             g->ramp = idx_tensor(ramp.data(), static_cast<int>(ramp.size()), dev);
             g->idx_tok = bt::Tensor::empty_on(dev, 1, 1, bt::Dtype::INT32);
@@ -1113,18 +1149,18 @@ struct Model::Impl {
             for (const auto& l : layers) any_window |= l.window > 0;
             g->use_len = a.attn_softcap == 0.0f && !any_window && a.head_dim % 32 == 0 && a.head_dim <= 256;
             if (!g->use_len) {
-                g->mask = bt::Tensor::zeros_on(dev, max_seq, 1, bt::Dtype::FP32);
+                g->mask = bt::Tensor::zeros_on(dev, s.max_seq, 1, bt::Dtype::FP32);
                 const float one = 1.0f;
                 g->ones = bt::Tensor::from_host_on(dev, &one, 1, 1);
             }
             if (a.pos == PosKind::Rope) {
-                ensure_rope(max_seq);
-                brolm::detail::resize_like(cos_step, 1, half, bt::Dtype::FP32, dev);
-                brolm::detail::resize_like(sin_step, 1, half, bt::Dtype::FP32, dev);
+                ensure_rope(s.max_seq);
+                brolm::detail::resize_like(s.cos_step, 1, half, bt::Dtype::FP32, dev);
+                brolm::detail::resize_like(s.sin_step, 1, half, bt::Dtype::FP32, dev);
             }
-            graph = std::move(g);
+            s.graph = std::move(g);
         }
-        GraphStep& g = *graph;
+        GraphStep& g = *s.graph;
         if (!g.use_len && g.mask_len != pos) {
             std::vector<float> m(static_cast<std::size_t>(g.cap), 0.0f);
             std::fill(m.begin(), m.begin() + pos, 1.0f);
@@ -1137,14 +1173,15 @@ struct Model::Impl {
         bt::copy_d2d(g.ramp, pos + 1, g.d_len, 0, 1);
         if (!g.use_len) bt::copy_d2d(g.ones, 0, g.mask, pos, 1);
         if (a.pos == PosKind::Rope) {
-            bt::copy_d2d(cos_all, pos * half, cos_step, 0, half);
-            bt::copy_d2d(sin_all, pos * half, sin_step, 0, half);
+            std::lock_guard<std::mutex> lk(rope_mu);
+            bt::copy_d2d(cos_all, pos * half, s.cos_step, 0, half);
+            bt::copy_d2d(sin_all, pos * half, s.sin_step, 0, half);
         }
         auto body = [&] {
-            bt::embedding_lookup_forward(embed, static_cast<const int32_t*>(g.idx_tok.data), 1, h);
-            embed_finish(1, Mode::Step, pos);
-            stack(1, Mode::Step);
-            head(false, logits);
+            bt::embedding_lookup_forward(embed, static_cast<const int32_t*>(g.idx_tok.data), 1, s.h);
+            embed_finish(s, 1, Mode::Step, pos);
+            stack(s, 1, Mode::Step);
+            head(s, false, s.logits);
         };
         if (!g.captured) {
             body();  // sizes every buffer, and is this token's step
@@ -1156,9 +1193,9 @@ struct Model::Impl {
         } else {
             g.graph.launch();
         }
-        brolm::detail::resize_like(out, 1, a.vocab_size, logits.dtype, dev);
-        bt::copy_d2d(logits, 0, out, 0, a.vocab_size);
-        cache_len += 1;
+        brolm::detail::resize_like(out, 1, a.vocab_size, s.logits.dtype, dev);
+        bt::copy_d2d(s.logits, 0, out, 0, a.vocab_size);
+        s.cache_len += 1;
         g.mask_len = pos + 1;
         return true;
     }
@@ -1317,7 +1354,6 @@ Model::Model() : impl_(std::make_unique<Impl>()) {}
 Model::~Model() = default;
 
 const Arch& Model::arch() const { return impl_->a; }
-int Model::cache_len() const { return impl_->cache_len; }
 
 namespace {
 
@@ -1380,7 +1416,7 @@ std::unique_ptr<Model> Model::load(const std::string& path_s, const LoadOptions&
     std::sort(paths.begin(), paths.end());
     t.st_owned.reserve(paths.size());
     for (const auto& p : paths) t.st_owned.push_back(st::File::open(p.string()));
-    for (const auto& f : t.st_owned) add_safetensors(t, f, "");
+    for (const auto& f : t.st_owned) add_safetensors(t, f, "", opts.skip_prefixes);
     alias_gamma_beta(t);
     std::unique_ptr<Model> m(new Model());
     m->impl_->build(cfg, t, opts, m->config_);
@@ -1392,7 +1428,7 @@ std::unique_ptr<Model> Model::load(const std::vector<const st::File*>& shards, c
     bt::init();
     if (shards.empty()) fail("no safetensors shards");
     Tensors t;
-    for (const st::File* f : shards) add_safetensors(t, *f, prefix);
+    for (const st::File* f : shards) add_safetensors(t, *f, prefix, opts.skip_prefixes);
     alias_gamma_beta(t);
     std::unique_ptr<Model> m(new Model());
     m->impl_->build(parse_config(config_json), t, opts, m->config_);
@@ -1410,70 +1446,105 @@ std::unique_ptr<Model> Model::load(const std::vector<const gg::File*>& shards, c
     return m;
 }
 
-void Model::allocate_cache(int max_seq_len) {
-    Impl& I = *impl_;
-    if (!I.a.causal) fail("allocate_cache: an encoder has no cache");
-    if (max_seq_len <= 0) fail("allocate_cache: max_seq_len must be positive");
-    if (max_seq_len != I.max_seq) {
-        I.graph.reset();
+// ── explicit states ──
+
+State Model::make_state(int max_seq_len) const {
+    const Impl& I = *impl_;
+    if (max_seq_len < 0) fail("make_state: max_seq_len must be non-negative");
+    if (max_seq_len > 0 && !I.a.causal) fail("make_state: an encoder has no cache");
+    State s;
+    State::Impl& S = *s.impl_;
+    S.max_seq = max_seq_len;
+    if (max_seq_len > 0) {
         const int kd = I.a.n_kv * I.a.head_dim;
-        for (auto& l : I.layers) {
-            brolm::detail::resize_like(l.K, max_seq_len, kd, I.dt, I.dev);
-            brolm::detail::resize_like(l.V, max_seq_len, kd, I.dt, I.dev);
+        S.K.resize(I.layers.size());
+        S.V.resize(I.layers.size());
+        for (std::size_t i = 0; i < I.layers.size(); ++i) {
+            S.K[i] = bt::Tensor::empty_on(I.dev, max_seq_len, kd, I.dt);
+            S.V[i] = bt::Tensor::empty_on(I.dev, max_seq_len, kd, I.dt);
         }
-        I.max_seq = max_seq_len;
     }
-    I.cache_len = 0;
+    return s;
 }
 
-void Model::reset_cache() { impl_->cache_len = 0; }
-
-void Model::truncate_cache(int len) {
-    if (len < 0 || len > impl_->cache_len) fail("truncate_cache: len out of range");
-    impl_->cache_len = len;
+void Model::truncate(State& s, int len) const {
+    if (len < 0 || len > s.impl_->cache_len) fail("truncate: len out of range");
+    s.impl_->cache_len = len;
 }
 
-void Model::forward_last(const int32_t* ids, int L, bt::Tensor& logits) {
+void Model::forward_last(State& s, const int32_t* ids, int L, bt::Tensor& logits) const {
     Impl& I = *impl_;
-    if (L <= 0) fail("forward_last: L must be positive");
-    if (I.cache_len + L > I.max_seq) fail("forward_last: the cache is full");
-    if (L == 1 && I.a.causal && I.step(ids[0], logits)) return;
-    I.ids_dev = idx_tensor(ids, L, I.dev);
-    I.embed_rows(L, Impl::Mode::Prefill, I.cache_len);
-    I.prefill(L, true, logits, nullptr);
+    State::Impl& S = *s.impl_;
+    I.check_room(S, L);
+    if (L == 1 && I.step(S, ids[0], logits)) return;
+    I.embed_rows(S, ids, L, Impl::Mode::Prefill, S.cache_len);
+    I.prefill(S, L, true, logits, nullptr);
 }
 
-void Model::forward(const int32_t* ids, int L, bt::Tensor& logits, bt::Tensor* hidden) {
+void Model::forward(State& s, const int32_t* ids, int L, bt::Tensor& logits, bt::Tensor* hidden) const {
     Impl& I = *impl_;
-    if (L <= 0) fail("forward: L must be positive");
-    I.ids_dev = idx_tensor(ids, L, I.dev);
-    I.embed_rows(L, Impl::Mode::Prefill, I.cache_len);
-    I.prefill(L, false, logits, hidden);
+    State::Impl& S = *s.impl_;
+    I.check_room(S, L);
+    I.embed_rows(S, ids, L, Impl::Mode::Prefill, S.cache_len);
+    I.prefill(S, L, false, logits, hidden);
 }
 
-void Model::embed_tokens(const int32_t* ids, int L, bt::Tensor& out) {
+void Model::forward_embeds(State& s, const bt::Tensor& embeds, int L, bt::Tensor& logits, bt::Tensor* hidden,
+                           bool last_only) const {
     Impl& I = *impl_;
-    if (L <= 0) fail("embed_tokens: L must be positive");
-    I.ids_dev = idx_tensor(ids, L, I.dev);
-    bt::embedding_lookup_forward(I.embed, static_cast<const int32_t*>(I.ids_dev.data), L, out);
-}
-
-void Model::forward_embeds(const bt::Tensor& embeds, int L, bt::Tensor& logits, bt::Tensor* hidden) {
-    Impl& I = *impl_;
-    if (L <= 0) fail("forward_embeds: L must be positive");
+    State::Impl& S = *s.impl_;
+    I.check_room(S, L);
     if (embeds.rows != L || embeds.cols != I.a.hidden) fail("forward_embeds: embeds must be (L, hidden)");
-    I.h = embeds.clone();
-    I.embed_finish(L, Impl::Mode::Prefill, I.cache_len);
-    I.prefill(L, false, logits, hidden);
+    if (embeds.dtype == I.dt) S.h = embeds.clone();
+    else bt::cast(embeds, S.h, I.dt);
+    I.embed_finish(S, L, Impl::Mode::Prefill, S.cache_len);
+    I.prefill(S, L, last_only, logits, hidden);
 }
 
-void Model::encode(const int32_t* ids, int L, bt::Tensor& hidden) {
+void Model::encode(State& s, const int32_t* ids, int L, bt::Tensor& hidden) const {
     Impl& I = *impl_;
+    State::Impl& S = *s.impl_;
     if (L <= 0) fail("encode: L must be positive");
-    I.ids_dev = idx_tensor(ids, L, I.dev);
-    I.embed_rows(L, Impl::Mode::Encode, 0);
-    I.stack(L, Impl::Mode::Encode);
-    hidden = I.x.clone();
+    I.embed_rows(S, ids, L, Impl::Mode::Encode, 0);
+    I.stack(S, L, Impl::Mode::Encode);
+    hidden = S.x.clone();
 }
+
+void Model::embed_tokens(const int32_t* ids, int L, bt::Tensor& out) const {
+    const Impl& I = *impl_;
+    if (L <= 0) fail("embed_tokens: L must be positive");
+    const bt::Tensor d = idx_tensor(ids, L, I.dev);
+    bt::embedding_lookup_forward(I.embed, static_cast<const int32_t*>(d.data), L, out);
+}
+
+// ── the model's own state ──
+
+State& Model::own() {
+    if (!own_) own_ = std::make_unique<State>(make_state(0));
+    return *own_;
+}
+
+int Model::cache_len() const { return own_ ? own_->len() : 0; }
+
+void Model::allocate_cache(int max_seq_len) {
+    if (!impl_->a.causal) fail("allocate_cache: an encoder has no cache");
+    if (max_seq_len <= 0) fail("allocate_cache: max_seq_len must be positive");
+    if (own_ && own_->capacity() == max_seq_len) {
+        own_->impl_->cache_len = 0;
+        return;
+    }
+    own_ = std::make_unique<State>(make_state(max_seq_len));
+}
+
+void Model::reset_cache() { if (own_) own_->impl_->cache_len = 0; }
+void Model::truncate_cache(int len) { truncate(own(), len); }
+void Model::forward_last(const int32_t* ids, int L, bt::Tensor& logits) { forward_last(own(), ids, L, logits); }
+void Model::forward(const int32_t* ids, int L, bt::Tensor& logits, bt::Tensor* hidden) {
+    forward(own(), ids, L, logits, hidden);
+}
+void Model::forward_embeds(const bt::Tensor& embeds, int L, bt::Tensor& logits, bt::Tensor* hidden) {
+    forward_embeds(own(), embeds, L, logits, hidden);
+}
+void Model::encode(const int32_t* ids, int L, bt::Tensor& hidden) { encode(own(), ids, L, hidden); }
 
 }  // namespace brolm::hf

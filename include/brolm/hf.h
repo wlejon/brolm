@@ -110,6 +110,30 @@ struct LoadOptions {
     // Weights stay at the compute dtype (FP16 on a GPU) by default; BF16
     // keeps checkpoints whose activations overflow FP16 in range.
     bool bf16 = false;
+    // Tensors under these prefixes (after the load prefix comes off) are not
+    // the model's: another tower sharing the checkpoint ("audio_tower.").
+    std::vector<std::string> skip_prefixes;
+};
+
+class Model;
+
+// One sequence's running state: its KV cache, the scratch its forwards use
+// and its captured decode step. A Model's weights are read-only, so any
+// number of States (streams, sessions) run on one Model; one State is used
+// by one thread at a time.
+class State {
+public:
+    ~State();
+    State(State&&) noexcept;
+    State& operator=(State&&) noexcept;
+    int len() const;       // tokens cached
+    int capacity() const;  // tokens it can hold
+
+private:
+    friend class Model;
+    State();
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 class Model {
@@ -133,6 +157,19 @@ public:
 
     const Arch& arch() const;
 
+    // ── explicit states ──
+    State make_state(int max_seq_len) const;
+    // Rolls `s` back to `len` tokens (0 <= len <= s.len()).
+    void truncate(State& s, int len) const;
+    void forward_last(State& s, const int32_t* ids, int L, brotensor::Tensor& logits) const;
+    void forward(State& s, const int32_t* ids, int L, brotensor::Tensor& logits,
+                 brotensor::Tensor* hidden = nullptr) const;
+    // `last_only`: `logits` := (1, vocab) for the last row (a prefill).
+    void forward_embeds(State& s, const brotensor::Tensor& embeds, int L, brotensor::Tensor& logits,
+                        brotensor::Tensor* hidden = nullptr, bool last_only = false) const;
+    void encode(State& s, const int32_t* ids, int L, brotensor::Tensor& hidden) const;
+
+    // ── the model's own state (one sequence at a time) ──
     // ── causal decoding (the surface brolm::detail::generate drives) ──
     struct Config { int vocab_size = 0; };
     const Config& config() const { return config_; }
@@ -150,7 +187,7 @@ public:
     // The raw embedding rows of `ids` (no embedding scale, no positions):
     // `out` := (L, hidden). forward(ids) == forward_embeds(embed_tokens(ids)),
     // so a caller can splice other rows (image tokens) in between.
-    void embed_tokens(const int32_t* ids, int L, brotensor::Tensor& out);
+    void embed_tokens(const int32_t* ids, int L, brotensor::Tensor& out) const;
     void forward_embeds(const brotensor::Tensor& embeds, int L, brotensor::Tensor& logits,
                         brotensor::Tensor* hidden = nullptr);
 
@@ -163,8 +200,10 @@ public:
 
 private:
     Model();
+    State& own();
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::unique_ptr<State> own_;
     Config config_;
 };
 
