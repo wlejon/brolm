@@ -8,14 +8,18 @@
 //   text...    the sentence to translate (remaining args are joined by spaces)
 //
 // Not run by ctest — for eyeballing the full translate pipeline against a real
-// checkpoint. Reads BROLM_NLLB_BEAMS for the beam width (default 5).
+// checkpoint. Reads BROLM_NLLB_BEAMS for the beam width (default 5), and
+// BROLM_PROFILE=N to translate N more times after the first and print where
+// their GPU time went (brotensor/profile.h).
 
 #define _CRT_SECURE_NO_WARNINGS   // std::getenv for the optional beam override
 
 #include "brolm/nllb.h"
 
+#include "brotensor/profile.h"
 #include "brotensor/runtime.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -44,6 +48,18 @@ int main(int argc, char** argv) {
 
         const std::string out = tr.translate(text, src_lang, tgt_lang, opts);
         std::printf("%s\n", out.c_str());
+
+        const int profile_iters = std::getenv("BROLM_PROFILE") ? std::atoi(std::getenv("BROLM_PROFILE")) : 0;
+        if (profile_iters > 0) {
+            using clk = std::chrono::steady_clock;
+            const auto t0 = clk::now();
+            brotensor::profile_begin();
+            for (int i = 0; i < profile_iters; ++i) (void)tr.translate(text, src_lang, tgt_lang, opts);
+            const std::string report = brotensor::profile_end(profile_iters);
+            std::fprintf(stderr, "translate: %.1f ms each\n%s",
+                         std::chrono::duration<double, std::milli>(clk::now() - t0).count() / profile_iters,
+                         report.c_str());
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;
