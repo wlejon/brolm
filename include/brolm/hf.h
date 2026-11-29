@@ -33,9 +33,14 @@
 // through the fused-dequant matmuls; tensors whose op has no quantized
 // kernel (the embedding lookup, norm gains) are dequantized at load.
 //
+// Encoder-decoder checkpoints (M2M100 / NLLB) hold two layer stacks; each
+// loads as its own Model (LoadOptions::stack): the encoder runs encode(), the
+// decoder's cross-attention reads the encoder rows given to its State
+// (set_memory), and a State can hold several hypotheses for beam search.
+//
 // brolm's named decoders (qwen::Qwen3Model, mistral3::TextModel,
-// gemma::Gemma2Model, llm2vec::Encoder) are this model behind their typed
-// configs.
+// gemma::Gemma2Model, llm2vec::Encoder, nllb::Translator) are this model
+// behind their typed configs.
 
 #include "brotensor/tensor.h"
 
@@ -57,7 +62,7 @@ enum class Placement {
     Post,       // norm(x + f(x))                       (BERT)
 };
 enum class Act { SiLU, GeluTanh, GeluExact, ReLU };
-enum class PosKind { Rope, Learned, None };
+enum class PosKind { Rope, Learned, Sinusoidal, None };
 
 // What the reader made of a checkpoint. Every field is filled at load.
 struct Arch {
@@ -84,6 +89,8 @@ struct Arch {
     int max_positions = 0;
     int position_offset = 0;      // learned positions start here (RoBERTa: pad + 1)
     bool token_types = false;     // token_type_embeddings (row 0 added)
+
+    bool cross_attn = false;      // attends an encoder's rows (State's memory)
 
     bool qk_norm = false;
     bool attn_bias = false;       // q/k/v biases
@@ -113,6 +120,8 @@ struct LoadOptions {
     // Tensors under these prefixes (after the load prefix comes off) are not
     // the model's: another tower sharing the checkpoint ("audio_tower.").
     std::vector<std::string> skip_prefixes;
+    // Of an encoder-decoder checkpoint: "encoder" or "decoder" (the default).
+    std::string stack;
 };
 
 class Model;
@@ -126,8 +135,9 @@ public:
     ~State();
     State(State&&) noexcept;
     State& operator=(State&&) noexcept;
-    int len() const;       // tokens cached
-    int capacity() const;  // tokens it can hold
+    int len() const;       // tokens cached (per hypothesis)
+    int capacity() const;  // tokens it can hold (per hypothesis)
+    int beams() const;     // hypotheses it holds
 
 private:
     friend class Model;
@@ -158,7 +168,18 @@ public:
     const Arch& arch() const;
 
     // ── explicit states ──
-    State make_state(int max_seq_len) const;
+    // `beams` hypotheses of up to max_seq_len tokens each. forward /
+    // forward_last / forward_embeds run on hypothesis 0 (the shared prefix);
+    // reorder and step_beams run them all.
+    State make_state(int max_seq_len, int beams = 1) const;
+    // Hypothesis b continues hypothesis parent[b]'s cache (b < parent.size()).
+    void reorder(State& s, const std::vector<int>& parent) const;
+    // Appends tokens[b] to hypothesis b for b < n, all at one position:
+    // `logits` := (n, vocab). On CUDA a captured graph per n.
+    void step_beams(State& s, const int32_t* tokens, int n, brotensor::Tensor& logits) const;
+    // A cross-attending decoder: the encoder's final rows (M, hidden) its
+    // cross-attention reads, for every hypothesis of `s`.
+    void set_memory(State& s, const brotensor::Tensor& memory) const;
     // Rolls `s` back to `len` tokens (0 <= len <= s.len()).
     void truncate(State& s, int len) const;
     void forward_last(State& s, const int32_t* ids, int L, brotensor::Tensor& logits) const;

@@ -54,21 +54,21 @@ void top_k_log_probs(const bt::Tensor& logits, int n, int k, std::vector<float>&
 
 }  // namespace
 
-std::vector<std::int32_t> beam_search(Decoder& dec,
+std::vector<std::int32_t> beam_search(const hf::Model& dec, hf::State& st,
                                       const std::vector<std::int32_t>& start_ids,
                                       int eos_id, const BeamOptions& opts) {
     if (start_ids.empty())
         throw std::runtime_error("nllb::beam_search: empty start_ids");
-    const int beams = std::max(1, opts.num_beams);
-    const int max_new = std::max(1, opts.max_new_tokens);
-    const int max_len = static_cast<int>(start_ids.size()) + max_new;
+    const int beams = st.beams();
+    const int max_new = std::min(std::max(1, opts.max_new_tokens),
+                                 st.capacity() - static_cast<int>(start_ids.size()));
+    if (max_new < 1) throw std::runtime_error("nllb::beam_search: the state has no room to generate");
 
     bt::Tensor logits;
 
-    // Prefill the forced prefix ([</s>, tgt_lang]) into hypothesis 0; the last
-    // step's logits predict the first generated token.
-    BeamState st = dec.make_beam_state(beams, max_len);
-    for (std::int32_t t : start_ids) dec.decode_beams(st, &t, 1, logits);
+    // Prefill the forced prefix ([</s>, tgt_lang]) into hypothesis 0; its
+    // last row's logits predict the first generated token.
+    dec.forward_last(st, start_ids.data(), static_cast<int>(start_ids.size()), logits);
 
     std::vector<Hypothesis> active(1);
     active[0].seq = start_ids;
@@ -121,9 +121,9 @@ std::vector<std::int32_t> beam_search(Decoder& dec,
         }
         // Each kept candidate continues its parent's cache with its token,
         // all of them in one step.
-        if (!next_active.empty()) {
-            dec.reorder_beams(st, parent);
-            dec.decode_beams(st, next_tok.data(), static_cast<int>(next_tok.size()), logits);
+        if (!next_active.empty() && step + 1 < max_new) {
+            dec.reorder(st, parent);
+            dec.step_beams(st, next_tok.data(), static_cast<int>(next_tok.size()), logits);
         }
         active = std::move(next_active);
 

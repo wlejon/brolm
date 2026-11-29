@@ -3,6 +3,8 @@
 #include "brotensor/safetensors.h"
 
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -28,10 +30,19 @@ Translator Translator::load(const std::string& model_dir) {
     NllbConfig cfg = NllbConfig::load(cfg_path.string());
     Tokenizer  tok = Tokenizer::load(tok_path.string());
 
+    std::ifstream in(cfg_path, std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::string config_json = ss.str();
+
     Translator t(std::move(cfg), std::move(tok));
-    st::File f = st::File::open(st_path.string());
-    t.enc_.load_weights(f);
-    t.dec_.load_weights(f);
+    const st::File f = st::File::open(st_path.string());
+    hf::LoadOptions eo;
+    eo.stack = "encoder";
+    t.enc_ = hf::Model::load({&f}, config_json, "", eo);
+    hf::LoadOptions dopt;
+    dopt.stack = "decoder";
+    t.dec_ = hf::Model::load({&f}, config_json, "", dopt);
     return t;
 }
 
@@ -41,12 +52,22 @@ std::vector<std::int32_t> Translator::translate_ids(
     if (src_ids.empty())
         throw std::runtime_error("nllb::Translator: empty source ids");
 
-    enc_.forward(src_ids.data(), static_cast<int>(src_ids.size()), enc_out_);
-    dec_.set_encoder_memory(enc_out_);
+    if (!enc_state_) enc_state_ = std::make_unique<hf::State>(enc_->make_state(0));
+    brotensor::Tensor enc_out;
+    enc_->encode(*enc_state_, src_ids.data(), static_cast<int>(src_ids.size()), enc_out);
 
     // Decoder is seeded with [</s>, tgt_lang]; beam search decodes to </s>.
     const std::vector<std::int32_t> start = tok_.decoder_start(tgt_lang);
-    return beam_search(dec_, start, tok_.eos_id(), opts);
+    const int beams = std::max(1, opts.num_beams);
+    const int need = std::min(static_cast<int>(start.size()) + std::max(1, opts.max_new_tokens),
+                              dec_->arch().max_positions);
+    if (!dec_state_ || dec_state_->beams() != beams || dec_state_->capacity() < need) {
+        dec_state_ = std::make_unique<hf::State>(dec_->make_state(need, beams));
+    } else {
+        dec_->truncate(*dec_state_, 0);
+    }
+    dec_->set_memory(*dec_state_, enc_out);
+    return beam_search(*dec_, *dec_state_, start, tok_.eos_id(), opts);
 }
 
 std::string Translator::translate(const std::string& text,

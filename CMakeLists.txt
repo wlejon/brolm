@@ -131,9 +131,6 @@ target_sources(brolm PRIVATE
     src/tokenizer_t5.cpp
     src/tokenizer_nllb.cpp
     src/nllb_config.cpp
-    src/detail/nllb_ops.cpp
-    src/nllb_encoder.cpp
-    src/nllb_decoder.cpp
     src/nllb_beam.cpp
     src/nllb.cpp
     src/qwen_tokenizer.cpp

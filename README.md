@@ -65,7 +65,7 @@ inference is checked on hardware that has the weights.
 | `brolm/mistral3_*.h`, `brolm/mistral_tokenizer.h` | Mistral 3.1 (Small 3.1, Pixtral): Tekken tokenizer, Pixtral preprocessor and vision tower, multimodal projector, text decoder, generation, and the `mistral3_vl.h` driver |
 | `brolm/gemma2.h`, `gemma2_config.h`, `gemma_tokenizer.h` | Gemma-2 decoder LLM and its SentencePiece-BPE tokenizer |
 | `brolm/llama3_tokenizer.h`, `brolm/llm2vec.h` | Llama-3 tokenizer; LLM2Vec, a LLaMA-family decoder used as a bidirectional text encoder |
-| `brolm/nllb.h`, `nllb_config.h`, `tokenizer_nllb.h` | NLLB-200 encoder-decoder translation |
+| `brolm/nllb.h`, `nllb_config.h`, `tokenizer_nllb.h` | NLLB-200 translation: beam search over an M2M100 checkpoint's two `hf::Model` stacks |
 | `brolm/modernbert.h`, `modernbert_config.h` | ModernBERT encoder |
 | `brolm/laya*.h` | Laya decision model on ModernBERT: choice / score / yes-no questions, a request scheduler packing concurrent callers into one forward per device, and soft-token gradients |
 | `brolm/hf.h` | Any Hugging Face transformer checkpoint (`config.json` + safetensors, or a GGUF file) with no model-specific code; the decoder under Qwen3 / Mistral 3 text / Gemma-2 / LLM2Vec — see [docs/hf.md](docs/hf.md) |

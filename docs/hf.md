@@ -12,11 +12,13 @@ brolm_hf bench <path> --prompt 128 --new 64   # prefill / decode timing
 brolm_hf encode <path> --ids-file ids.i32 --out h.f32 [--bidirectional]
 ```
 
-It is also the decoder under brolm's named LLM classes: `qwen::Qwen3Model`,
+It is also the model under brolm's named classes: `qwen::Qwen3Model`,
 `mistral3::TextModel`, `gemma::Gemma2Model` and `llm2vec::Encoder` keep their
 typed configs and turn them into the `config.json` the reader takes
 (`Model::load(shards, config_json, prefix)`), so every one of them gets the
-captured decode step, GGUF and quantized weights.
+captured decode step, GGUF and quantized weights; `nllb::Translator` is the
+two stacks of an M2M100 checkpoint plus its tokenizer and beam search; and
+brosoundml's Qwen3-ASR decoder is the Qwen3 inside its checkpoint.
 
 ## How a checkpoint is read
 
@@ -48,6 +50,14 @@ captured decode step, GGUF and quantized weights.
 - **Causal or encoder**: `architectures` naming a `CausalLM` / `LMHeadModel`
   head is a decoder; the BERT family and `ForMaskedLM` heads are encoders.
   `LoadOptions::bidirectional` runs a decoder as an encoder (LLM2Vec).
+- **Encoder-decoders** (M2M100 / NLLB) have an `encoder.layers.` and a
+  `decoder.layers.` stack; `LoadOptions::stack` picks which one a `Model` is
+  (the decoder by default), with that stack's heads / FFN width from the
+  config and its final `layer_norm`. A decoder layer's `encoder_attn.*` and
+  `encoder_attn_layer_norm` make it cross-attending. M2M100's sinusoidal
+  positions (from `pad_token_id + 1`), `scale_embedding`, LayerNorm eps 1e-5
+  and the head tied to `model.shared` come from `model_type`. Other
+  encoder-decoder families (BART, Marian, T5) are refused.
 
 ### GGUF
 
@@ -90,7 +100,19 @@ window needs it).
 A `Model` holds only weights. A sequence's KV cache, scratch and captured
 step live in a `State` (`make_state(max_len)`, then `forward(state, ...)`), so
 any number of streams run on one loaded model; the stateless-looking calls
-(`allocate_cache`, `forward`, ...) use the model's own state.
+(`allocate_cache`, `forward`, ...) use the model's own state. Each captured
+step owns its scratch, so a later, longer prefill never moves memory a graph
+points at.
+
+A State can hold several hypotheses (`make_state(max_len, beams)`): every
+layer's K and V share one buffer, hypothesis b's rows from `b * max_len`.
+`forward` prefills hypothesis 0; `step_beams(state, tokens, n)` appends one
+token to each of hypotheses 0..n-1 (one captured graph per n: the linears
+batched over the n rows, each row's attention over its own block);
+`reorder(state, parent)` moves every cached row of the hypotheses that change
+parent in one gather and one scatter. A cross-attending decoder reads the
+encoder rows given by `set_memory(state, memory)`, projected once to each
+layer's cross K / V.
 `brolm::detail::generate` drives a loaded causal model (sampling, penalties,
 grammars).
 
@@ -123,6 +145,11 @@ Q8_0 GGUF.
 | Qwen3-0.6B (safetensors) | 5.6 ms | 2.07 ms/token |
 | Qwen3-0.6B Q8_0 (GGUF) | 8.4 ms | 1.49 ms/token |
 | Mistral-Small-3.1-24B Q4_K_M (GGUF) | 76.8 ms | 16.7 ms/token (~14 GB of weights a token: 85% of DRAM bandwidth) |
+
+NLLB-200-distilled-600M, 5 beams, a 25-token English sentence to French:
+84 ms (29 beam steps, each one graph; the tied 256k-row head is 16 ms of
+it, read once per step at 93% of DRAM bandwidth). Its hypotheses match
+transformers' token for token.
 
 The reader builds the op sequence a hand-written decoder of these families
 would, so a direct implementation buys no speed; it buys whatever its model
