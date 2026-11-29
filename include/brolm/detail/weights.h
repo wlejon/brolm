@@ -30,6 +30,7 @@
 #include "brolm/detail/compute.h"
 
 #include "brotensor/gguf.h"
+#include "brotensor/ops/embedding.h"
 #include "brotensor/safetensors.h"
 #include "brotensor/tensor.h"
 #include "brotensor/runtime.h"
@@ -125,6 +126,22 @@ inline std::vector<float> permute_rope_fp32(const std::vector<float>& src,
     return dst;
 }
 
+// The source row of each destination row for the interleaved <- HF permute
+// of the first num_heads * head_dim rows (rows past them stay in place).
+inline std::vector<std::int32_t> rope_permute_rows(int rows, int num_heads, int head_dim) {
+    std::vector<std::int32_t> order(static_cast<std::size_t>(rows));
+    for (int r = 0; r < rows; ++r) order[static_cast<std::size_t>(r)] = r;
+    const int half = head_dim / 2;
+    for (int h = 0; h < num_heads; ++h) {
+        const int base = h * head_dim;
+        for (int i = 0; i < half && base + 2 * i + 1 < rows; ++i) {
+            order[static_cast<std::size_t>(base + 2 * i)] = base + i;
+            order[static_cast<std::size_t>(base + 2 * i + 1)] = base + i + half;
+        }
+    }
+    return order;
+}
+
 // Byte-level row permute (interleaved <- HF). Works for any dtype where a
 // "row" of `cols` elements occupies `bytes_per_row` contiguous bytes —
 // dense (FP32/FP16/BF16/INT8) and gguf quant carriers alike.
@@ -195,13 +212,17 @@ public:
                                       int num_heads, int head_dim,
                                       brotensor::Tensor& dst,
                                       const std::string& label) const override {
+        // Upload at the compute dtype, then reorder the rows where they are:
+        // one gather, no round trip through the host.
         brotensor::Tensor raw;
         const auto& view = need_(prefix_ + name);
         brotensor::safetensors::upload_compute_checked(view, rows, cols, raw, label);
-        std::vector<float> host = detail_::download_fp32(raw);
-        std::vector<float> perm = detail_::permute_rope_fp32(host, num_heads,
-                                                             head_dim, cols);
-        dst = brolm::detail::upload_host(perm.data(), rows, cols);
+        const std::vector<std::int32_t> order =
+            detail_::rope_permute_rows(rows, num_heads, head_dim);
+        const brotensor::Tensor idx = brotensor::Tensor::from_raw_bytes_on(
+            raw.device, order.data(), rows, 1, brotensor::Dtype::INT32,
+            order.size() * sizeof(std::int32_t));
+        brotensor::gather_rows(raw, idx, dst);
     }
 
     void download_host_fp16(const std::string& name, int rows, int cols,
