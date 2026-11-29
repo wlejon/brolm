@@ -71,6 +71,7 @@
 #include "brotensor/tensor.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -124,8 +125,8 @@ public:
     ~TextModel();
     TextModel(const TextModel&) = delete;
     TextModel& operator=(const TextModel&) = delete;
-    TextModel(TextModel&&) noexcept = default;
-    TextModel& operator=(TextModel&&) noexcept = default;
+    TextModel(TextModel&&) noexcept;
+    TextModel& operator=(TextModel&&) noexcept;
 
     // Load weights from one or more safetensors shards. Tensor keys follow the
     // HF convention `model.language_model.<...>`. Pass the matching prefix.
@@ -266,7 +267,28 @@ private:
     // head_dim), using the tables + position streams prepare_mrope_ staged.
     // Only dims [0, rotary_dim) per head are rotated; pass-through dims are
     // untouched.
-    void apply_partial_mrope_(brotensor::Tensor& qk, int num_heads, int L);
+    struct DecodeGraph;
+    // With a decode graph the positions are its staged (1, 1) rows and the
+    // tables are not regrown (the graph sized them at setup).
+    void apply_partial_mrope_(brotensor::Tensor& qk, int num_heads, int L, DecodeGraph* g = nullptr);
+
+    // The per-device M-RoPE tables grown to cover max_pos (bucketed); returns
+    // the index of the device's entry in mrope_states_.
+    int ensure_mrope_tables_(brotensor::Device dev, int max_pos);
+
+    // The layer stack + final norm + LM head over h_ (L rows already in it).
+    // With a decode graph, the three ops that take a host scalar read device
+    // state instead (M-RoPE positions, the KV append row, the attention
+    // length) and the cache lengths are left to the caller, so the body can
+    // be captured once and replayed.
+    void run_stack_(int L, std::vector<LayerCache>& cache, DecodeGraph* g, brotensor::Tensor& logits_out);
+
+    // A single-token decode replayed as one CUDA graph; false when this step
+    // must run eagerly (not CUDA, a pipeline, profiling, positions past the
+    // tables, mismatched full-attention lengths).
+    bool try_graph_step_(const brotensor::Tensor& embeds, int32_t pos_t, int32_t pos_h, int32_t pos_w,
+                         std::vector<LayerCache>& cache, brotensor::Tensor& logits_out);
+    std::unique_ptr<DecodeGraph> graph_;
 
     Qwen35Config::Text cfg_;
     int rotary_dim_ = 0;
@@ -307,6 +329,8 @@ private:
     std::vector<MRopeDeviceState> mrope_states_;
     std::vector<int32_t> pos_t_host_, pos_h_host_, pos_w_host_;
     int mrope_max_pos_ = 0;
+    // The device the scratch below lives on; a layer on another device drops it.
+    brotensor::Device scratch_dev_ = brotensor::Device::CPU;
 
     // Linear-attention scratch (see qwen35_text.cpp linear_attn_block_).
     brotensor::Tensor lin_in_all_;     // (T, qkv_ch + vdim + 2*lin_h_v) fused input GEMV

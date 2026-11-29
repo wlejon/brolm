@@ -4,6 +4,8 @@
 #include "brolm/detail/compute.h"
 #include "brolm/detail/device.h"
 #include "brolm/detail/profile.h"
+#include "brotensor/cuda_graph.h"
+#include "brotensor/detail/dispatch.h"
 #include "brotensor/ops.h"
 #include "brotensor/runtime.h"
 #include "brotensor/tensor.h"
@@ -119,7 +121,34 @@ TextModel::TextModel(const Qwen35Config::Text& cfg) : cfg_(cfg) {
     }
 }
 
+// ─── CUDA-graph decode state ────────────────────────────────────────────────
+//
+// One captured single-token step, replayed per generated token (the
+// DenseDecoder treatment). The host scalars the eager step bakes in become
+// device state staged between replays: the M-RoPE positions (rows of the
+// cached tables), the full-attention KV append row (scatter_rows) and the
+// attention length (a valid-key mask for flash_attention_decode_masked). The
+// graph bakes in the cache's buffers and the tables, so `key` records them and
+// a step over anything else recaptures; an eager forward drops the graph,
+// since it resizes the scratch the graph reads.
+struct TextModel::DecodeGraph {
+    int cap = 0;                    // full-attention cache rows
+    int mask_len = -1;              // leading 1s in `mask`
+    bool captured = false;
+    std::vector<const void*> key;
+    bt::Tensor in;                  // (1, hidden) staged input embedding
+    bt::Tensor idx_row;             // (1, 1) INT32 KV append row
+    bt::Tensor pos_t, pos_h, pos_w; // (1, 1) INT32 M-RoPE positions
+    bt::Tensor ramp;                // INT32 0, 1, 2, ... the staging copies read
+    bt::Tensor ones;                // (1, 1) FP32 = 1
+    bt::Tensor mask;                // (cap, 1) FP32 valid-key mask
+    bt::Tensor logits;              // the replay's output
+    bt::CudaGraph graph;
+};
+
 TextModel::~TextModel() = default;
+TextModel::TextModel(TextModel&&) noexcept = default;
+TextModel& TextModel::operator=(TextModel&&) noexcept = default;
 
 bt::Device TextModel::stage_device(int stage_idx) const {
     if (cfg_.pipeline_devices.empty()) return bt::default_device();
@@ -256,14 +285,7 @@ void TextModel::prepare_mrope_(const std::vector<int32_t>& pos_t,
     mrope_max_pos_ = max_pos;
 }
 
-void TextModel::apply_partial_mrope_(bt::Tensor& qk, int num_heads, int L) {
-    const int HD = cfg_.head_dim;
-    const int rd = rotary_dim_;
-    if (rd == 0) return;
-    const int rot_cols = num_heads * rd;
-
-    const bt::Device dev = qk.device;
-
+int TextModel::ensure_mrope_tables_(bt::Device dev, int max_pos) {
     MRopeDeviceState* dev_st = nullptr;
     for (auto& s : mrope_states_) {
         if (s.device == dev) {
@@ -276,9 +298,9 @@ void TextModel::apply_partial_mrope_(bt::Tensor& qk, int num_heads, int L) {
         dev_st = &mrope_states_.back();
         dev_st->device = dev;
     }
-
-    if (mrope_max_pos_ > dev_st->tbl_max_pos) {
-        const int cap = std::max({mrope_max_pos_, 2 * dev_st->tbl_max_pos, 1023});
+    if (max_pos > dev_st->tbl_max_pos) {
+        const int rd = rotary_dim_;
+        const int cap = std::max({max_pos, 2 * dev_st->tbl_max_pos, 1023});
         internal::MRopePairing pairing = internal::mrope_pairing(d_t_, d_h_, d_w_);
         build_axis_tables(cap, d_t_, rd, cfg_.rope.rope_theta,
                           pairing.t_pairs, dev_st->cos_t, dev_st->sin_t, dev);
@@ -288,10 +310,31 @@ void TextModel::apply_partial_mrope_(bt::Tensor& qk, int num_heads, int L) {
                           pairing.w_pairs, dev_st->cos_w, dev_st->sin_w, dev);
         dev_st->tbl_max_pos = cap;
     }
+    return static_cast<int>(dev_st - mrope_states_.data());
+}
 
-    dev_st->pos_t_dev = make_idx_device(pos_t_host_.data(), L, dev);
-    dev_st->pos_h_dev = make_idx_device(pos_h_host_.data(), L, dev);
-    dev_st->pos_w_dev = make_idx_device(pos_w_host_.data(), L, dev);
+void TextModel::apply_partial_mrope_(bt::Tensor& qk, int num_heads, int L, DecodeGraph* g) {
+    const int HD = cfg_.head_dim;
+    const int rd = rotary_dim_;
+    if (rd == 0) return;
+    const int rot_cols = num_heads * rd;
+
+    const bt::Device dev = qk.device;
+    // The graph step sized the tables at setup; its positions are staged.
+    MRopeDeviceState* dev_st =
+        &mrope_states_[static_cast<std::size_t>(ensure_mrope_tables_(dev, g ? 0 : mrope_max_pos_))];
+    const bt::Tensor* pt = &dev_st->pos_t_dev;
+    const bt::Tensor* ph = &dev_st->pos_h_dev;
+    const bt::Tensor* pw = &dev_st->pos_w_dev;
+    if (g) {
+        pt = &g->pos_t;
+        ph = &g->pos_h;
+        pw = &g->pos_w;
+    } else {
+        dev_st->pos_t_dev = make_idx_device(pos_t_host_.data(), L, dev);
+        dev_st->pos_h_dev = make_idx_device(pos_h_host_.data(), L, dev);
+        dev_st->pos_w_dev = make_idx_device(pos_w_host_.data(), L, dev);
+    }
 
     // Choose a scratch tensor: q_rot_ or k_rot_
     bt::Tensor& scratch = (num_heads == cfg_.num_attention_heads) ? q_rot_ : k_rot_;
@@ -306,9 +349,9 @@ void TextModel::apply_partial_mrope_(bt::Tensor& qk, int num_heads, int L) {
         dev_st->cos_t, dev_st->sin_t,
         dev_st->cos_h, dev_st->sin_h,
         dev_st->cos_w, dev_st->sin_w,
-        static_cast<const int32_t*>(dev_st->pos_t_dev.data),
-        static_cast<const int32_t*>(dev_st->pos_h_dev.data),
-        static_cast<const int32_t*>(dev_st->pos_w_dev.data),
+        static_cast<const int32_t*>(pt->data),
+        static_cast<const int32_t*>(ph->data),
+        static_cast<const int32_t*>(pw->data),
         /*head_dim=*/rd,
         /*num_heads=*/num_heads,
         /*d_t=*/d_t_, /*d_h=*/d_h_, /*d_w=*/d_w_,
@@ -410,12 +453,6 @@ void TextModel::forward_embeds(const bt::Tensor& embeds,
     }
     if (embed_.size() == 0) fail("forward_embeds: weights not loaded");
 
-    const int HD   = cfg_.head_dim;
-    const int n_q  = cfg_.num_attention_heads;
-    const int n_kv = cfg_.num_key_value_heads;
-    const float eps = cfg_.rms_norm_eps;
-    const int q_dim  = n_q  * HD;
-
     // Convert positions to int32 (brotensor expects int32 streams).
     std::vector<int32_t> pos_t(L), pos_h(L), pos_w(L);
     for (int i = 0; i < L; ++i) {
@@ -424,6 +461,9 @@ void TextModel::forward_embeds(const bt::Tensor& embeds,
         pos_w[static_cast<std::size_t>(i)] = static_cast<int32_t>(mrope_w[static_cast<std::size_t>(i)]);
     }
 
+    if (L == 1 && try_graph_step_(embeds, pos_t[0], pos_h[0], pos_w[0], cache, logits_out)) return;
+    graph_.reset();  // the eager forward resizes the scratch a captured step reads
+
     // Stage the M-RoPE position streams + tables once for the whole layer
     // stack.
     prepare_mrope_(pos_t, pos_h, pos_w, L);
@@ -431,8 +471,16 @@ void TextModel::forward_embeds(const bt::Tensor& embeds,
     // Initialise the residual stream from the supplied embeddings. Clone so we
     // don't mutate the caller's tensor across the layer stack.
     h_ = embeds.clone();
+    run_stack_(L, cache, nullptr, logits_out);
+}
 
-    bt::Device prev_dev = bt::Device::CPU;
+void TextModel::run_stack_(int L, std::vector<LayerCache>& cache, DecodeGraph* g, bt::Tensor& logits_out) {
+    const int HD   = cfg_.head_dim;
+    const int n_q  = cfg_.num_attention_heads;
+    const int n_kv = cfg_.num_key_value_heads;
+    const float eps = cfg_.rms_norm_eps;
+
+    bt::Device prev_dev = scratch_dev_;
 
     for (int li = 0; li < cfg_.num_hidden_layers; ++li) {
         LayerSlot& layer = layers_[static_cast<std::size_t>(li)];
@@ -468,7 +516,7 @@ void TextModel::forward_embeds(const bt::Tensor& embeds,
             FullAttnKVCache& kvc = c.full;
             if (kvc.k.size() == 0) fail("forward: full-attn cache not allocated");
             const int max_seq = kvc.k.rows;
-            if (kvc.len + L > max_seq) {
+            if (!g && kvc.len + L > max_seq) {
                 fail("forward: cache_len + L exceeds allocated capacity");
             }
 
@@ -499,23 +547,33 @@ void TextModel::forward_embeds(const bt::Tensor& embeds,
             // Partial M-RoPE on q and k.
             {
                 brolm::detail::profile::ScopedStage ps(brolm::detail::profile::Stage::rope);
-                apply_partial_mrope_(qn_, n_q,  L);
-                apply_partial_mrope_(kn_, n_kv, L);
+                apply_partial_mrope_(qn_, n_q,  L, g);
+                apply_partial_mrope_(kn_, n_kv, L, g);
             }
 
             // GQA: append the n_kv-width k/v straight to the cache; the decode
             // op maps query head h to KV head h/(n_q/n_kv).
             {
                 brolm::detail::profile::ScopedStage ps(brolm::detail::profile::Stage::kv_append);
-                bt::kv_cache_append(kn_, v_, kvc.len, kvc.k, kvc.v);
+                if (g) {
+                    bt::scatter_rows(kn_, g->idx_row, kvc.k);
+                    bt::scatter_rows(v_,  g->idx_row, kvc.v);
+                } else {
+                    bt::kv_cache_append(kn_, v_, kvc.len, kvc.k, kvc.v);
+                }
             }
 
             // Causal attention against the populated cache.
             {
                 brolm::detail::profile::ScopedStage ps(brolm::detail::profile::Stage::attention);
-                bt::flash_attention_decode(qn_, kvc.k, kvc.v,
-                                           kvc.len + L, n_q, n_kv, attn_);
-                kvc.len += L;
+                if (g) {
+                    bt::flash_attention_decode_masked(qn_, kvc.k, kvc.v, static_cast<const float*>(g->mask.data),
+                                                      n_q, n_kv, attn_);
+                } else {
+                    bt::flash_attention_decode(qn_, kvc.k, kvc.v,
+                                               kvc.len + L, n_q, n_kv, attn_);
+                    kvc.len += L;
+                }
 
                 // attn_output_gate: attn = attn * sigmoid(gate) BEFORE o_proj.
                 bt::sigmoid_forward(gate_, gate_sig_);
@@ -598,9 +656,9 @@ void TextModel::forward_embeds(const bt::Tensor& embeds,
                     }
                     bt::cast(lin_b_sl, lin_beta_, bt::Dtype::FP32);
                 }
-                lin_log_A_ = layer.lin.A_log;
-                lin_log_A_.rows = lin_h_v;
-                lin_log_A_.cols = 1;
+                // A view, not a copy: Tensor's copy-assign deep-copies.
+                lin_log_A_ = bt::Tensor::view(layer.lin.A_log.device, layer.lin.A_log.data, lin_h_v, 1,
+                                              bt::Dtype::FP32);
             } else {
                 if (norm_.dtype != bt::Dtype::FP32) {
                     bt::cast(norm_, lin_x_fp32_, bt::Dtype::FP32);
@@ -671,9 +729,8 @@ void TextModel::forward_embeds(const bt::Tensor& embeds,
                                        *lin_x, lin_beta_);
 
                 // 6) log_A as (num_heads, 1) FP32
-                lin_log_A_ = layer.lin.A_log;
-                lin_log_A_.rows = lin_h_v;
-                lin_log_A_.cols = 1;
+                lin_log_A_ = bt::Tensor::view(layer.lin.A_log.device, layer.lin.A_log.data, lin_h_v, 1,
+                                              bt::Dtype::FP32);
             }
 
             // 7) Pre-recurrence q/k transforms + GQA expansion
@@ -722,7 +779,7 @@ void TextModel::forward_embeds(const bt::Tensor& embeds,
                                                  /*d_k=*/lin_d_k, /*d_v=*/lin_d_v,
                                                  c.lin.recurrent, lin_O_);
                 }
-                c.lin.len += L;
+                if (!g) c.lin.len += L;
             }
 
             const bt::Tensor* z_fp32 = lin_z;
@@ -769,8 +826,12 @@ void TextModel::forward_embeds(const bt::Tensor& embeds,
     if (h_.device != final_device()) {
         h_ = h_.to(final_device());
     }
+    // Scratch stays put across forwards while every layer and the head share
+    // one device; norm_ moving to another final device forces a reset next time.
+    scratch_dev_ = prev_dev;
     if (final_device() != prev_dev) {
         norm_ = bt::Tensor();
+        scratch_dev_ = bt::Device::CPU;
     }
     {
         brolm::detail::profile::ScopedStage ps(brolm::detail::profile::Stage::final_norm);
@@ -780,7 +841,120 @@ void TextModel::forward_embeds(const bt::Tensor& embeds,
         brolm::detail::profile::ScopedStage ps(brolm::detail::profile::Stage::lm_head);
         detail::linear_batched(lm_head_, /*bias=*/nullptr, norm_, logits_out);
     }
-    (void)q_dim;
+}
+
+// ─── graph decode step ───────────────────────────────────────────────────────
+
+bool TextModel::try_graph_step_(const bt::Tensor& embeds, int32_t pos_t, int32_t pos_h, int32_t pos_w,
+                                std::vector<LayerCache>& cache, bt::Tensor& logits_out) {
+    namespace prof = brolm::detail::profile;
+    if (!cfg_.pipeline_devices.empty() && cfg_.pipeline_devices.size() > 1) return false;
+    const bt::Device dev = layer_device(0);
+    if (dev.type != bt::DeviceType::CUDA || !bt::graph_capture_available(dev)) return false;
+    if (final_device() != dev || embeds.device != dev) return false;
+    if (prof::enabled()) return false;  // profiling brackets ops in syncs; capture forbids them
+
+    // Every full-attention layer appends at the same row; find it and the cap.
+    int pos = -1, cap = 0;
+    std::vector<const void*> key;
+    key.reserve(cache.size() * 2 + 6);
+    for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
+        const LayerCache& c = cache[static_cast<std::size_t>(i)];
+        if (cfg_.layer_types[static_cast<std::size_t>(i)] == LayerType::Full) {
+            if (pos < 0) {
+                pos = c.full.len;
+                cap = c.full.k.rows;
+            } else if (c.full.len != pos || c.full.k.rows != cap) {
+                return false;
+            }
+            key.push_back(c.full.k.data);
+            key.push_back(c.full.v.data);
+        } else {
+            key.push_back(c.lin.recurrent.data);
+            key.push_back(c.lin.conv_state.data);
+        }
+    }
+    if (pos < 0 || pos >= cap) return false;  // no attention layer, or full (eager reports it)
+
+    // The tables cover the whole cache so they never regrow under a graph.
+    const MRopeDeviceState& st =
+        mrope_states_[static_cast<std::size_t>(ensure_mrope_tables_(dev, std::max(cap, mrope_max_pos_)))];
+    if (pos_t < 0 || pos_h < 0 || pos_w < 0 ||
+        std::max({pos_t, pos_h, pos_w}) > st.tbl_max_pos) {
+        return false;
+    }
+    for (const bt::Tensor* t : {&st.cos_t, &st.sin_t, &st.cos_h, &st.sin_h, &st.cos_w, &st.sin_w}) {
+        key.push_back(t->data);
+    }
+
+    if (!graph_ || graph_->key != key) {
+        auto s = std::make_unique<DecodeGraph>();
+        s->cap = cap;
+        s->key = key;
+        std::vector<int32_t> ramp(static_cast<std::size_t>(std::max(cap, st.tbl_max_pos + 1)));
+        for (std::size_t i = 0; i < ramp.size(); ++i) ramp[i] = static_cast<int32_t>(i);
+        s->ramp = make_idx_device(ramp.data(), static_cast<int>(ramp.size()), dev);
+        const float one = 1.0f;
+        s->ones = bt::Tensor::from_host_on(dev, &one, 1, 1);
+        s->mask = bt::Tensor::zeros_on(dev, cap, 1, bt::Dtype::FP32);
+        s->mask_len = 0;
+        s->idx_row = bt::Tensor::empty_on(dev, 1, 1, bt::Dtype::INT32);
+        s->pos_t = bt::Tensor::empty_on(dev, 1, 1, bt::Dtype::INT32);
+        s->pos_h = bt::Tensor::empty_on(dev, 1, 1, bt::Dtype::INT32);
+        s->pos_w = bt::Tensor::empty_on(dev, 1, 1, bt::Dtype::INT32);
+        s->in = bt::Tensor::empty_on(dev, 1, cfg_.hidden_size, embeds.dtype);
+        graph_ = std::move(s);
+    }
+    DecodeGraph& g = *graph_;
+    if (embeds.dtype != g.in.dtype) return false;
+
+    // Resync the mask when this isn't the next consecutive step.
+    if (g.mask_len != pos) {
+        std::vector<float> hmask(static_cast<std::size_t>(g.cap), 0.0f);
+        std::fill(hmask.begin(), hmask.begin() + pos, 1.0f);
+        bt::detail::alloc_for(dev).memcpy_h2d(g.mask.data, hmask.data(),
+                                              static_cast<std::size_t>(g.cap) * sizeof(float), dev.index);
+        g.mask_len = pos;
+    }
+
+    // Stage this step: all device-side and stream-ordered ahead of the replay.
+    bt::copy_d2d(embeds, 0, g.in, 0, cfg_.hidden_size);
+    bt::copy_d2d(g.ramp, pos, g.idx_row, 0, 1);
+    bt::copy_d2d(g.ramp, pos_t, g.pos_t, 0, 1);
+    bt::copy_d2d(g.ramp, pos_h, g.pos_h, 0, 1);
+    bt::copy_d2d(g.ramp, pos_w, g.pos_w, 0, 1);
+    bt::copy_d2d(g.ones, 0, g.mask, pos, 1);  // mask[pos] = 1
+
+    auto step_body = [&] {
+        brolm::detail::resize_like(h_, 1, cfg_.hidden_size, g.in.dtype, dev);
+        bt::copy_d2d(g.in, 0, h_, 0, cfg_.hidden_size);
+        run_stack_(1, cache, &g, g.logits);
+    };
+    if (!g.captured) {
+        // The warm-up sizes every buffer (capture must not allocate) and
+        // computes this step; capture records the same ops without running them.
+        step_body();
+        bt::sync_all();
+        {
+            bt::CudaGraphCapture capture(dev);
+            step_body();
+            g.graph = capture.finish();
+        }
+        g.captured = true;
+    } else {
+        g.graph.launch();
+    }
+
+    brolm::detail::resize_like(logits_out, 1, g.logits.cols, g.logits.dtype, dev);
+    bt::copy_d2d(g.logits, 0, logits_out, 0, g.logits.cols);
+
+    for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
+        LayerCache& c = cache[static_cast<std::size_t>(i)];
+        if (cfg_.layer_types[static_cast<std::size_t>(i)] == LayerType::Full) c.full.len += 1;
+        else c.lin.len += 1;
+    }
+    g.mask_len = pos + 1;
+    return true;
 }
 
 }  // namespace brolm::qwen35
