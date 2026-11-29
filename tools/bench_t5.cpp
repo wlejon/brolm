@@ -2,7 +2,7 @@
 // and times forward() over an L-token sequence (synthetic ids: the encoder's
 // cost does not depend on which tokens they are).
 //
-// usage: brolm_bench_t5 <weights.safetensors> [--len L] [--iters N] [--warmup N] [--profile N]
+// usage: brolm_bench_t5 <weights.safetensors | shard dir> [--len L] [--iters N] [--warmup N] [--profile N]
 //   --profile N  after the timed iterations, profile N more on the GPU
 //                (brotensor/profile.h: per-kernel time against the device's peaks)
 
@@ -13,15 +13,17 @@
 #include <brotensor/safetensors.h>
 #include <brotensor/tensor.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <vector>
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <weights.safetensors> [--len L] [--iters N] [--warmup N] [--profile N]\n",
+        std::fprintf(stderr, "usage: %s <weights.safetensors | shard dir> [--len L] [--iters N] [--warmup N] [--profile N]\n",
                      argv[0]);
         return 1;
     }
@@ -45,8 +47,20 @@ int main(int argc, char** argv) {
         using clk = std::chrono::steady_clock;
         const auto t_load = clk::now();
         brolm::t5::TextEncoder enc{brolm::t5::T5Config{}};
-        brotensor::safetensors::File f = brotensor::safetensors::File::open(path);
-        enc.load_weights(f);
+        // A file, or a directory of shards (text_encoder_2/ of a Flux checkpoint).
+        std::vector<brotensor::safetensors::File> files;
+        if (std::filesystem::is_directory(path)) {
+            std::vector<std::filesystem::path> shards;
+            for (const auto& e : std::filesystem::directory_iterator(path))
+                if (e.path().extension() == ".safetensors") shards.push_back(e.path());
+            std::sort(shards.begin(), shards.end());
+            for (const auto& s : shards) files.push_back(brotensor::safetensors::File::open(s.string()));
+        } else {
+            files.push_back(brotensor::safetensors::File::open(path));
+        }
+        std::vector<const brotensor::safetensors::File*> ptrs;
+        for (const auto& f : files) ptrs.push_back(&f);
+        enc.load_weights(ptrs);
         std::fprintf(stderr, "loaded in %.0f ms\n",
                      std::chrono::duration<double, std::milli>(clk::now() - t_load).count());
 
