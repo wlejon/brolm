@@ -19,7 +19,7 @@ multimodal models go through [broimage](https://github.com/wlejon/broimage).
 
 brolm is one of the engine libraries of the
 [bro ecosystem](https://github.com/wlejon/bro/blob/main/docs/ecosystem.md):
-[bro](https://github.com/wlejon/bro) links it under `BRO_WITH_LM` and exposes it
+[bro](https://github.com/wlejon/bro) links it and exposes it
 to apps as `bro.lm` through the JavaScript binding in `src/api/` (`brolm_api`),
 which needs [bronze](https://github.com/wlejon/bronze) and
 [brass](https://github.com/wlejon/brass); brodiffusion and brosoundml build on it.
