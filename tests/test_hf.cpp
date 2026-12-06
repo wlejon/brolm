@@ -1,6 +1,6 @@
 // brolm::hf against Hugging Face transformers (fp32), for every checkpoint
-// under weights/hf/<name>/ that tests/ref/hf_models.json has a record of
-// (tests/ref/gen_hf_models.py writes it). Checkpoints that are absent skip.
+// under weights/hf/<name>/ that tests/ref/hf_models.json has a record of.
+// Checkpoints that are absent skip.
 //
 // Causal models: the last prompt position's top-20 logits within FP16
 // rounding of the reference, the same top token, and the greedy

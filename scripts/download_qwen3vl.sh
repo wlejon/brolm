@@ -35,7 +35,7 @@ DEST="${1:-${REPO_ROOT}/weights/$(basename "${REPO}")}"
 
 if ! command -v hf >/dev/null 2>&1; then
     echo "error: 'hf' (Hugging Face CLI) not found on PATH." >&2
-    echo "       Install with: pip install -U huggingface_hub" >&2
+    echo "       Install with: curl -LsSf https://hf.co/cli/install.sh | bash" >&2
     exit 1
 fi
 

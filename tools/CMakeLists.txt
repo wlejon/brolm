@@ -82,3 +82,11 @@ else()
     target_compile_options(brolm_llm2vec_encode PRIVATE -Wall -Wextra)
 endif()
 
+add_executable(brolm_convert_llm2vec convert_llm2vec.cpp)
+target_link_libraries(brolm_convert_llm2vec PRIVATE brolm)
+if(MSVC)
+    target_compile_options(brolm_convert_llm2vec PRIVATE /W4)
+else()
+    target_compile_options(brolm_convert_llm2vec PRIVATE -Wall -Wextra)
+endif()
+

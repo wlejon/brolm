@@ -13,8 +13,7 @@ namespace {
 
 // (token, id) pairs from Qwen/Qwen3.5-0.8B's `tokenizer_config.json`
 // (`added_tokens_decoder`). Verified against the downloaded shard:
-//   $ python -c "import json; d=json.load(open('tokenizer_config.json'));
-//                print(d['added_tokens_decoder'])"
+//   $ bronze eval "console.log(JSON.parse(Bronze.fs.readText('tokenizer_config.json')).added_tokens_decoder)"
 // The whole Qwen3.5 size lineup ships the same vocab + added_tokens block,
 // so this table is shared across 0.8B/2B/4B/9B/35B/122B.
 //

@@ -1,8 +1,7 @@
 // Numeric parity of brolm's Laya port against the upstream PyTorch reference.
 //
-// tests/ref/laya_parity.json comes from tests/ref/gen_laya_parity.py (run the
-// reference rl_common.py / rl_agent_api.py over a varied set of calls). This
-// test checks, against it:
+// tests/ref/laya_parity.json holds pre-recorded upstream reference outputs over
+// a varied set of calls. This test checks, against it:
 //   - tokenizer ids for a battery of strings, exactly;
 //   - python_json_spacing(JSON.stringify form) == json.dumps form;
 //   - build_sequence ids + marker positions per call, exactly (default and

@@ -7,7 +7,7 @@
 # points at the GATED `meta-llama/Meta-Llama-3-8B-Instruct`. We sidestep the
 # gate entirely by pulling the base from NousResearch's ungated mirror (identical
 # weights) and repointing the adapter configs at the local base dir, so the
-# downstream merge (scripts/convert-llm2vec.py) never touches a gated repo.
+# downstream merge (brolm_convert_llm2vec) never touches a gated repo.
 #
 #   base        NousResearch/Meta-Llama-3-8B-Instruct   (~16 GB, 4 shards)
 #   mntp        McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp
@@ -81,18 +81,28 @@ for f in adapter_config.json adapter_model.safetensors; do
 done
 
 # --- repoint adapter base_model_name_or_path at the local ungated base ---
-python - "$OUT_DIR" <<'PY'
-import json, os, sys
-out = sys.argv[1]
-base = os.path.join(out, "base")
-for name in ("mntp", "supervised"):
-    p = os.path.join(out, name, "adapter_config.json")
-    with open(p) as f: cfg = json.load(f)
-    old = cfg.get("base_model_name_or_path")
-    cfg["base_model_name_or_path"] = base
-    with open(p, "w") as f: json.dump(cfg, f, indent=2)
-    print(f"repointed {name}: {old} -> {base}")
-PY
+if command -v bronze >/dev/null 2>&1; then
+    OUT_DIR="$OUT_DIR" bronze eval '
+        const out = Bronze.getenv("OUT_DIR");
+        const base = Bronze.path.join(out, "base");
+        for (const name of ["mntp", "supervised"]) {
+            const p = Bronze.path.join(out, name, "adapter_config.json");
+            const cfg = JSON.parse(Bronze.fs.readText(p));
+            const old = cfg.base_model_name_or_path;
+            cfg.base_model_name_or_path = base;
+            Bronze.fs.writeText(p, JSON.stringify(cfg, null, 2) + "\n");
+            console.log(`repointed ${name}: ${old} -> ${base}`);
+        }
+    '
+else
+    for name in mntp supervised; do
+        p="$OUT_DIR/$name/adapter_config.json"
+        esc_base="$(printf '%s\n' "$OUT_DIR/base" | sed 's/[&/\]/\\&/g')"
+        sed -i.bak -E "s|(\"base_model_name_or_path\"[[:space:]]*:[[:space:]]*\")[^\"]*(\")|\\1${esc_base}\\2|" "$p"
+        rm -f "$p.bak"
+        echo "repointed $name -> $OUT_DIR/base"
+    done
+fi
 
 echo; echo "Done. Layout:"
 du -sh "$OUT_DIR"/base "$OUT_DIR"/mntp "$OUT_DIR"/supervised 2>/dev/null || true

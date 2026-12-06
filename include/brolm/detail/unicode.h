@@ -8,7 +8,7 @@
 // normalizer, so matching their ids on non-ASCII text needs the same
 // classification and the same normalization. This header provides exactly
 // that much of Unicode, table-driven from src/detail/unicode_tables.h (which
-// scripts/gen_unicode_tables.py generates from CPython's unicodedata; the
+// scripts/gen_unicode_tables.js generates from official UCD files; the
 // Unicode version is recorded in version()).
 //
 // Decoding is lenient: an invalid UTF-8 byte decodes to the surrogate-escape

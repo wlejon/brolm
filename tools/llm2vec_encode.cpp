@@ -1,15 +1,12 @@
 // Ad-hoc CLI driver + parity harness backend for the LLM2Vec encoder.
 //
 // Loads an LLM2Vec (bidirectional LLaMA) checkpoint — config.json +
-// model.safetensors, the merged layout scripts/convert-llm2vec.py writes — runs
+// model.safetensors, the merged layout brolm_convert_llm2vec writes — runs
 // one bidirectional forward over a sequence of token ids read from a file, and
 // dumps the per-token hidden states as raw little-endian float32. With --pool it
 // dumps the masked-mean-pooled sentence embedding instead.
 //
-// This is the C++ side of scripts/llm2vec_parity.sh: the Python reference
-// (scripts/llm2vec_ref.py) writes the ids + its own hidden states, this reads
-// the ids and writes ours, and the shell script diffs the two. Force the CPU
-// backend so the compute dtype is FP32 and matches the FP32 reference exactly:
+// Force the CPU backend for FP32 compute:
 //   BROTENSOR_DEFAULT_DEVICE=CPU brolm_llm2vec_encode ...
 //
 // Usage:
@@ -26,7 +23,7 @@
 //   --out PATH          raw little-endian float32 output
 //   --pool              output the (hidden,1) masked-mean embedding, not (L,hidden)
 //
-// Not run by ctest — driven by scripts/llm2vec_parity.sh.
+// Not run by ctest.
 
 #include "brolm/llm2vec.h"
 #include "brolm/detail/profile.h"

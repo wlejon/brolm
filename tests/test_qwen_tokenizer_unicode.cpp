@@ -1,7 +1,7 @@
 // Qwen byte-level BPE vs Hugging Face `tokenizers` on non-ASCII text.
 //
-// tests/ref/qwen_tokenizer_unicode.json (scripts/gen_qwen_tokenizer_fixture.py)
-// holds HF's encodings of a 700-string corpus — English with contractions,
+// tests/ref/qwen_tokenizer_unicode.json holds HF's encodings of a 700-string
+// corpus — English with contractions,
 // code, digits, whitespace mixes, CJK, Korean, Cyrillic, Greek, Arabic,
 // Hebrew, Indic scripts with combining marks, Thai/Lao/Khmer/Burmese,
 // Vietnamese, Turkish, German, emoji + ZWJ sequences, full-width punctuation,

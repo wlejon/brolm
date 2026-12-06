@@ -15,7 +15,7 @@
 //      marked rows.
 //
 // Numerical accuracy against the HF LLM2Vec reference needs the real merged
-// checkpoint (scripts/convert-llm2vec.py) and lives in a future gated test.
+// checkpoint (brolm_convert_llm2vec) and lives in a future gated test.
 
 #include "brolm/llm2vec.h"
 #include "brolm/detail/compute.h"

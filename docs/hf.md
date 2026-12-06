@@ -119,8 +119,8 @@ grammars).
 
 ## Checked against transformers
 
-`tests/ref/gen_hf_models.py` runs every checkpoint under `weights/hf/<name>/`
-through transformers in fp32 and writes `tests/ref/hf_models.json`;
+`tests/ref/hf_models.json` holds pre-recorded fp32 reference outputs for
+checkpoints under `weights/hf/<name>/`;
 `brolm_test_hf` compares (last-position top-20 logits within FP16 rounding,
 the same top token, the greedy continuation; encoder hidden rows). On a 4090,
 all agree on the full 16-token greedy continuation:

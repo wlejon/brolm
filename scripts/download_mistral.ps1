@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Download Mistral-Small-3.1-24B-Instruct-2503 into brolm's gitignored
     weights/ directory. PowerShell port of download_mistral.sh.
@@ -63,7 +63,7 @@ $ModelName = ($Repo -split '/')[-1]
 $Dest = if ($DestDir) { $DestDir } else { Join-Path $RepoRoot "weights\$ModelName" }
 
 if (-not (Get-Command hf -ErrorAction SilentlyContinue)) {
-    Write-Error "'hf' (Hugging Face CLI) not found on PATH. Install with: pip install -U huggingface_hub"
+    Write-Error "'hf' (Hugging Face CLI) not found on PATH. Install with: irm https://hf.co/cli/install.ps1 | iex"
     exit 1
 }
 

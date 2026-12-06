@@ -1,9 +1,9 @@
 // BioCLIP (ViT-B/16), BioCLIP 2 (ViT-L/14) and BioCLIP 2.5 Huge (ViT-H/14)
-// parity against open_clip (tests/ref/gen_bioclip_fixture.py ->
-// tests/fixtures/bioclip{,-2,-2.5}.bin) on the CPU and on the default GPU when
+// parity against pre-recorded open_clip fixtures
+// (tests/fixtures/bioclip{,-2,-2.5}.bin) on the CPU and on the default GPU when
 // there is one.
 //
-// Weights are the open_clip releases converted by scripts/convert-openclip.py:
+// Weights are the open_clip releases converted by scripts/convert-openclip.js:
 // BROLM_BIOCLIP_DIR / BROLM_BIOCLIP2_DIR / BROLM_BIOCLIP25_DIR, else the
 // brovisionml-data sibling (../brovisionml-data/bioclip, bioclip-2,
 // bioclip-2.5). Each model's
@@ -326,8 +326,7 @@ void run_model(const char* name, const char* env, const char* sibling) {
     const fs::path fixture = fs::path(BROLM_TEST_FIXTURE_DIR) / (std::string(name) + ".bin");
     std::printf("=== %s parity vs open_clip ===\n", name);
     if (!fs::exists(dir / "model.safetensors") || !fs::exists(fixture)) {
-        std::printf("[skip] need %s and %s (scripts/convert-openclip.py, "
-                    "tests/ref/gen_bioclip_fixture.py; or set %s)\n",
+        std::printf("[skip] need %s and %s (scripts/convert-openclip.js; or set %s)\n",
                     (dir / "model.safetensors").string().c_str(), fixture.string().c_str(), env);
         return;
     }

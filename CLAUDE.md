@@ -89,7 +89,7 @@ src/                       — one .cpp per public header (CLIP tokenizer is
                              `detail/byte_level_bpe.cpp`
 tests/                     — one `int main()` test per header, run via ctest
 tools/                     — ad-hoc driver binaries
-scripts/                   — shell-only helpers (e.g. weight download)
+scripts/                   — shell & Bronze JS helpers (weight download, table gen, conversion)
 weights/                   — real HF checkpoints used by gated tests (gitignored)
 ```
 
@@ -100,11 +100,11 @@ and `tests/CMakeLists.txt`).
 ## Conventions
 
 - **C++20 runtime + build.** The library, its tests, and its validation are
-  pure C++ (shell for glue). The one exception is **offline weight-prep**: like
-  the other siblings (`brosoundml/scripts/convert-*.py`,
-  `brovisionml/scripts/convert-*.py`), one-off HF→brolm conversion / adapter-merge
-  scripts live in `scripts/` as Python and are never invoked at build or run time
-  — they produce a checkpoint the C++ loaders then read directly.
+  pure C++ (shell and Bronze JS for offline glue). One-off HF→brolm conversion
+  / adapter-merge tools live in `scripts/` (Bronze JS, e.g.
+  `scripts/convert-openclip.js`) or `tools/` (C++20, e.g.
+  `brolm_convert_llm2vec`) and are never invoked at build or run time — they
+  produce a checkpoint the C++ loaders then read directly.
 - **No CUDA/Metal in this repo.** GPU paths must go through brotensor ops; if a
   kernel is missing, add it to brotensor.
 - **Tokenizers share `brolm::detail::bpe`.** New byte-level-BPE families should
@@ -113,7 +113,8 @@ and `tests/CMakeLists.txt`).
   `merges.txt` (or `tokenizer.json`); models read the sharded safetensors +
   `config.json` from a directory. Most families load with no conversion; when a
   checkpoint ships in a form the loaders can't consume as-is (e.g. LoRA adapters
-  that must be merged into the base weights), a `scripts/convert-*.py` prepares a
+  that must be merged into the base weights), an offline converter
+  (`brolm_convert_llm2vec` or `scripts/convert-openclip.js`) prepares a
   merged checkpoint offline and the C++ loader reads that. `.gguf` checkpoints
   (llama.cpp format) load through the same model classes via `from_gguf` /
   `load_weights(gguf::File)`; both containers go through the

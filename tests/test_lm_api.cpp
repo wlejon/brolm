@@ -567,8 +567,8 @@ static void test_generation_weights() {
 }
 
 // Weights-gated: bro.lm.loadModernBert over a Laya checkpoint's encoder,
-// against Hugging Face's ModernBertModel (tests/ref/gen_modernbert_encode.py
-// writes the fixture): the same [CLS] ... [SEP] ids, and hidden states that
+// against pre-recorded ModernBertModel reference outputs in
+// tests/ref/modernbert_encode.json: the same [CLS] ... [SEP] ids, and hidden states that
 // match row for row. LAYA_MODEL_DIR, else D:/projects/laya.
 static void test_modernbert() {
     std::cout << "[weights] ModernBERT encoder..." << std::endl;

@@ -16,7 +16,7 @@
 // 32 layers, hidden 4096, 32 q / 8 kv heads (GQA 4:1), head_dim 128, SiLU
 // SwiGLU, RMSNorm eps 1e-5, rope_theta 5e5, vocab 128256 → a 4096-dim
 // embedding. The two LoRA adapters are merged into the base weights offline by
-// scripts/convert-llm2vec.py, so this loader reads a plain HF Llama safetensors
+// brolm_convert_llm2vec, so this loader reads a plain HF Llama safetensors
 // checkpoint directly.
 //
 // Tensor names follow the HF LLaMA convention rooted at `model.`

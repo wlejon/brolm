@@ -39,17 +39,16 @@ brolm_add_test(brolm_test_whisper_tokenizer test_whisper_tokenizer.cpp)
 brolm_add_test(brolm_test_clip           test_clip.cpp)
 brolm_add_test(brolm_test_t5             test_t5.cpp)
 brolm_add_test(brolm_test_llm2vec        test_llm2vec.cpp)
-# brolm::hf against transformers fp32 (tests/ref/gen_hf_models.py writes
-# tests/ref/hf_models.json); checkpoints under <repo>/weights/hf, skipped
-# when absent.
+# brolm::hf against pre-recorded fp32 references in tests/ref/hf_models.json;
+# checkpoints under <repo>/weights/hf, skipped when absent.
 brolm_add_test(brolm_test_hf             test_hf.cpp)
 target_compile_definitions(brolm_test_hf PRIVATE BROLM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 brolm_add_test(brolm_test_quantize_t5    test_quantize_t5.cpp)
 brolm_add_test(brolm_test_clip_image     test_clip_image.cpp)
 brolm_add_test(brolm_test_clip_score     test_clip_score.cpp)
 brolm_add_test(brolm_test_bioclip_gpu     test_bioclip_gpu.cpp)
-# BioCLIP / BioCLIP 2 / BioCLIP 2.5 numeric parity against open_clip (tests/ref/
-# gen_bioclip_fixture.py writes the gitignored fixtures); converted weights
+# BioCLIP / BioCLIP 2 / BioCLIP 2.5 numeric parity against open_clip fixtures
+# under tests/fixtures/; converted weights (scripts/convert-openclip.js)
 # from BROLM_BIOCLIP_DIR / BROLM_BIOCLIP2_DIR / BROLM_BIOCLIP25_DIR or
 # ../brovisionml-data. Skips
 # without them.
@@ -80,8 +79,8 @@ brolm_add_test(brolm_test_grammar_sampler         test_grammar_sampler.cpp)
 brolm_add_test(brolm_test_grammar_jit             test_grammar_jit.cpp)
 target_include_directories(brolm_test_grammar_jit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 brolm_add_test(brolm_test_laya test_laya.cpp)
-# Numeric parity against the PyTorch reference (tests/ref/gen_laya_parity.py
-# writes the fixture); weights from LAYA_MODEL_DIR or the ../laya sibling.
+# Numeric parity against the pre-recorded reference fixtures under tests/ref/;
+# weights from LAYA_MODEL_DIR or the ../laya sibling.
 brolm_add_test(brolm_test_laya_parity test_laya_parity.cpp)
 # Request scheduler behaviour (priority, split across GPUs, deadlines,
 # shutdown); same weights lookup, skips without them.
