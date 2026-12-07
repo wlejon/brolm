@@ -64,6 +64,11 @@ REPO=Qwen/Qwen3.5-2B scripts/download_qwen35.sh
 `tools/` carries an ad-hoc driver that runs the pipeline against a real image file:
 
 ```bash
+# Linux / macOS (Ninja)
+build/tools/brolm_run_qwen35_image \
+    weights/Qwen3.5-0.8B path/to/image.png "Describe the image."
+
+# Windows (MSVC)
 build/tools/Release/brolm_run_qwen35_image \
     weights/Qwen3.5-0.8B path/to/image.png "Describe the image."
 ```

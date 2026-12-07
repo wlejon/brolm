@@ -76,8 +76,10 @@ Key CMake options (full dependency rules and CI notes in
 | Option | Default | Effect |
 |---|---|---|
 | `BROTENSOR_WITH_CUDA` / `_METAL` / `_VULKAN` | `OFF` | Enable GPU backend in `brotensor` (required for quantised GGUF) |
+| `BROLM_ENABLE_API` | `ON` | Build the `brolm_api` Bronze JavaScript binding (`bro.lm`) |
 | `BROLM_TESTS` | `ON` standalone | Build unit and integration tests under `tests/` |
 | `BROLM_TOOLS` | `ON` standalone | Build ad-hoc CLI drivers under `tools/` (not run by ctest) |
+| `BROLM_COVERAGE` | `OFF` | Instrument `brolm` for gcov coverage (`--coverage -O0 -g`, GCC/Clang top-level only) |
 | `BROLM_INSTALL` | `OFF` | Install static lib + headers (prefer `add_subdirectory`) |
 
 CI tests the CPU build on Linux (GCC, Clang), Windows (MSVC), and macOS

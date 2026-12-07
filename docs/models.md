@@ -46,6 +46,7 @@ resolution, CI coverage, and versioning for `brolm`.
 | `brolm/laya*.h` | Laya decision model on ModernBERT: choice / score / yes-no questions, a request scheduler packing concurrent callers into one forward per device, and soft-token gradients |
 | `brolm/hf.h` | Any Hugging Face transformer checkpoint (`config.json` + safetensors, or a GGUF file) with no model-specific code; the decoder under Qwen3 / Mistral 3 text / Gemma-2 / LLM2Vec — see [hf.md](hf.md) |
 | `brolm/sampler.h`, `brolm/grammar.h`, `brolm/grammar_jit.h` | Samplers and penalties (min-p, DRY, repetition); regex/grammar-constrained decoding with DFA logit masks, JIT-compiled through `brass` |
+| `brolm/verified_validator.h` | SMT-guided semantic constraint validation & repair over structured outputs via `brass::verify` |
 | `brolm/alignment_adapter.h` | Trainable adapter: LLM hidden states → diffusion-conditioning tensors |
 | `brolm/api.h` | The `bronze` JavaScript binding (`bro.lm`) |
 
@@ -117,9 +118,9 @@ std::string out = vlm.generate(prompt, { img });
 
 ## Build, Dependencies, and Platforms
 
-Every dependency — `bromath`, `brotensor`, `broimage`, and `bronze` with
-`brass` — is pinned to a commit in `CMakeLists.txt` (`bro_dependency()`,
-`cmake/bro_deps.cmake`) and resolves in ecosystem order:
+Every ecosystem dependency — `bromath`, `brotensor`, `broimage`, and `bronze`
+with `brass` — is declared with `bro_dependency()` in `CMakeLists.txt`
+(`cmake/bro_deps.cmake`) and resolves in ecosystem order:
 
 1. An existing target wins (`bro` adds them first).
 2. A working tree beside this one (`../bromath`, `../brotensor`, `../broimage`,
@@ -138,8 +139,10 @@ JavaScript binding (`src/api/`, `brolm_api`) must compile against the same
 | Option | Default | Effect |
 |---|---|---|
 | `BROTENSOR_WITH_CUDA` / `_METAL` / `_VULKAN` | `OFF` | Forward GPU backend selection to `brotensor` (Vulkan is the AMD path) |
+| `BROLM_ENABLE_API` | `ON` | Build the `brolm_api` Bronze JavaScript binding (`bro.lm`) |
 | `BROLM_TESTS` | `ON` standalone | Build the unit/integration suite under `tests/` |
 | `BROLM_TOOLS` | `ON` standalone | Build the ad-hoc tool drivers under `tools/` (not run by ctest) |
+| `BROLM_COVERAGE` | `OFF` | Instrument `brolm` for gcov coverage (`--coverage -O0 -g`, GCC/Clang top-level only) |
 | `BROLM_INSTALL` | `OFF` | Install the static library and public headers (`brolm` is consumed via `add_subdirectory`, not `find_package`; no CMake package config is generated) |
 
 ### Runtime Backends & Platforms
@@ -152,8 +155,8 @@ Linux (GCC and Clang), and macOS (arm64).
 ## CI & Versioning
 
 CI builds and tests a plain clone on Linux (GCC + Clang), Windows (MSVC), and
-macOS/arm64, building the whole stack from source at the pinned dependency
-commits.
+macOS/arm64, building the whole stack from source against each sibling's `main`
+branch.
 
 `weights/` is 86 GB and gitignored, so CI runners never have it. Model tests
 gate on the checkpoint being present and skip without it; the rest build
@@ -170,5 +173,5 @@ and config JSON whose shapes and offsets index buffers. Dependencies are built
 ahead of the traced build so their findings stay in their own repos.
 
 **Versioning:** Pre-1.0. Consumers build this repo from source (a working tree
-beside them or a pinned commit), so a tag is a pin point rather than a
-compatibility promise.
+beside them or the head of `main`; release tags carry `cmake/bro_lock.cmake`),
+so a tag is a release checkpoint rather than an ABI compatibility promise.
