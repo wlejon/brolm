@@ -313,25 +313,25 @@ long schema_count(const brotensor::json::Value& schema, const char* key) {
 }
 
 // `min` to `max` (max < 0: unbounded) repetitions of `item` joined by `sep`,
-// as plain BNF: the required ones in a row, then the optional ones as a chain
-// of named rules (`<name>_opt<k>` admits up to k more), so the grammar never
-// admits more than `max` and grows linearly with it. A single nested
-// expression instead compiles in time superquadratic in `max` (1.4 s at 400).
-std::string bounded_list(const std::string& item, const std::string& sep, long min, long max,
-                         std::ostringstream& bnf_out, const std::string& name) {
+// as plain BNF: the required ones in a row, then the optional ones nested,
+// so the grammar never admits more than `max`. Nested, each position has one
+// way through: a flat run of `(sep item)?` is ambiguous and its subset
+// construction blows up, and a chain of rules referring to the next is cut
+// short by the matcher's call stack (MAX_CALL_STACK, 64).
+std::string bounded_list(const std::string& item, const std::string& sep, long min, long max) {
     if (max == 0) return "";
     std::string out = item;
     for (long i = 1; i < std::max(min, 1L); ++i) out += " " + sep + " " + item;
     if (max < 0) {
         out += " (" + sep + " " + item + ")*";
     } else {
+        // Built inside out in one buffer: prefix and suffix, not a copy per level.
         const long optional = max - std::max(min, 1L);
-        for (long k = 1; k <= optional; ++k) {
-            bnf_out << name << "_opt" << k << " ::= (" << sep << " " << item;
-            if (k > 1) bnf_out << " " << name << "_opt" << (k - 1);
-            bnf_out << ")?\n";
-        }
-        if (optional > 0) out += " " + name + "_opt" + std::to_string(optional);
+        std::string tail;
+        tail.reserve(static_cast<size_t>(optional) * (sep.size() + item.size() + 6));
+        for (long i = 0; i < optional; ++i) tail += "(" + sep + " " + item + " ";
+        for (long i = 0; i < optional; ++i) tail += ")?";
+        if (optional > 0) out += " " + tail;
     }
     return min <= 0 ? "(" + out + ")?" : out;
 }
@@ -372,7 +372,7 @@ std::string json_schema_node_to_bnf(const brotensor::json::Value& schema,
         } else if (schema_count(schema, "maxLength") >= 0 || schema_count(schema, "minLength") > 0) {
             const long mx = schema_count(schema, "maxLength");
             const long mn = std::max(0L, schema_count(schema, "minLength"));
-            const std::string chars = bounded_list("strchar", "", mn, mx, bnf_out, rule_name);
+            const std::string chars = bounded_list("strchar", "", mn, mx);
             bnf_out << rule_name << " ::= \"\\\"\" " << chars << " \"\\\"\"\n";
         } else {
             bnf_out << rule_name << " ::= string\n";
@@ -392,7 +392,7 @@ std::string json_schema_node_to_bnf(const brotensor::json::Value& schema,
         }
         const long mn = std::max(0L, schema_count(schema, "minItems"));
         const long mx = schema_count(schema, "maxItems");
-        const std::string items = bounded_list(item_rule, "ws \",\" ws", mn, mx, bnf_out, rule_name);
+        const std::string items = bounded_list(item_rule, "ws \",\" ws", mn, mx);
         bnf_out << rule_name << " ::= \"[\" ws " << items << " ws \"]\"\n";
     } else if (type == "object") {
         if (schema.is_object() && schema.contains("properties")) {

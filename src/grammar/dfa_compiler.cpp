@@ -152,89 +152,123 @@ CompiledDfa DfaCompiler::minimize(const CompiledDfa& dfa) {
         return dfa;
     }
 
-    // Moore's partition refinement algorithm
-    std::vector<int32_t> partition(dfa.num_states, 0);
-    bool has_accept = false;
-    bool has_non_accept = false;
+    // Hopcroft's partition refinement, O(S * 256 * log S). (Moore's splits a
+    // counting chain one state per pass: a string bounded at 400 characters
+    // took hundreds of passes over every state.) The dead transition (-1) is
+    // an explicit sink state in a block of its own, so no real state merges
+    // with it and the result is the one Moore's gives.
+    const int32_t S = dfa.num_states;
+    const int32_t N = S + 1;
+    const int32_t sink = S;
+    auto next_of = [&](int32_t s, int b) -> int32_t {
+        if (s == sink) return sink;
+        const int32_t t = dfa.transition_table[static_cast<size_t>(s) * 256 + b];
+        return t < 0 ? sink : t;
+    };
 
-    for (int32_t s = 0; s < dfa.num_states; ++s) {
-        if (dfa.is_accept_state[s]) {
-            has_accept = true;
-        } else {
-            has_non_accept = true;
-        }
+    // Predecessors by byte, as CSR: inv_off[b * (N + 1) + t] .. [+1].
+    std::vector<int32_t> inv_off(static_cast<size_t>(256) * (N + 1) + 1, 0);
+    std::vector<int32_t> inv(static_cast<size_t>(256) * N);
+    for (int b = 0; b < 256; ++b) {
+        int32_t* off = inv_off.data() + static_cast<size_t>(b) * (N + 1);
+        for (int32_t s = 0; s < N; ++s) ++off[next_of(s, b) + 1];
+        for (int32_t t = 0; t < N; ++t) off[t + 1] += off[t];
+        std::vector<int32_t> fill(off, off + N);
+        int32_t* out = inv.data() + static_cast<size_t>(b) * N;
+        for (int32_t s = 0; s < N; ++s) out[fill[next_of(s, b)]++] = s;
     }
 
-    int current_num_partitions = 1;
-    if (has_accept && has_non_accept) {
-        current_num_partitions = 2;
-        for (int32_t s = 0; s < dfa.num_states; ++s) {
-            partition[s] = dfa.is_accept_state[s] ? 1 : 0;
-        }
-    }
-
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        int next_partition_id = 0;
-        std::vector<int32_t> new_partition(dfa.num_states);
-
-        for (int p = 0; p < current_num_partitions; ++p) {
-            std::map<std::vector<int32_t>, int32_t> sig_to_part;
-
-            for (int32_t s = 0; s < dfa.num_states; ++s) {
-                if (partition[s] != p) continue;
-
-                std::vector<int32_t> sig(256);
-                for (int b = 0; b < 256; ++b) {
-                    int32_t nxt = dfa.transition_table[static_cast<size_t>(s) * 256 + b];
-                    sig[b] = (nxt == -1) ? -1 : partition[nxt];
-                }
-
-                auto it = sig_to_part.find(sig);
-                if (it == sig_to_part.end()) {
-                    int assigned = next_partition_id++;
-                    sig_to_part[sig] = assigned;
-                    new_partition[s] = assigned;
-                } else {
-                    new_partition[s] = it->second;
-                }
+    // Blocks are contiguous runs of `elems`; marked states move to a block's front.
+    std::vector<int32_t> elems(N), pos(N), blk(N);
+    std::vector<int32_t> bstart, bend, bmark;
+    std::vector<char> in_work;
+    std::vector<int32_t> work;
+    {
+        int32_t k = 0;
+        for (int cls = 0; cls < 3; ++cls) {
+            const int32_t start = k;
+            for (int32_t s = 0; s < N; ++s) {
+                const int c = s == sink ? 2 : (dfa.is_accept_state[s] ? 1 : 0);
+                if (c == cls) { elems[k] = s; pos[s] = k; blk[s] = static_cast<int32_t>(bstart.size()); ++k; }
+            }
+            if (k > start) {
+                bstart.push_back(start); bend.push_back(k); bmark.push_back(0);
+                in_work.push_back(1); work.push_back(static_cast<int32_t>(bstart.size()) - 1);
             }
         }
+    }
 
-        if (next_partition_id != current_num_partitions) {
-            changed = true;
-            current_num_partitions = next_partition_id;
-            partition = std::move(new_partition);
+    std::vector<int32_t> splitter, touched;
+    while (!work.empty()) {
+        const int32_t a = work.back();
+        work.pop_back();
+        in_work[a] = 0;
+        splitter.assign(elems.begin() + bstart[a], elems.begin() + bend[a]);
+        for (int b = 0; b < 256; ++b) {
+            const int32_t* off = inv_off.data() + static_cast<size_t>(b) * (N + 1);
+            const int32_t* src = inv.data() + static_cast<size_t>(b) * N;
+            for (int32_t t : splitter) {
+                for (int32_t i = off[t]; i < off[t + 1]; ++i) {
+                    const int32_t p = src[i];
+                    const int32_t y = blk[p];
+                    const int32_t front = bstart[y] + bmark[y];
+                    if (pos[p] < front) continue;   // already marked
+                    const int32_t q = elems[front];
+                    std::swap(elems[pos[p]], elems[front]);
+                    pos[q] = pos[p];
+                    pos[p] = front;
+                    if (bmark[y]++ == 0) touched.push_back(y);
+                }
+            }
+            for (int32_t y : touched) {
+                const int32_t marked = bmark[y];
+                bmark[y] = 0;
+                if (marked == bend[y] - bstart[y]) continue;   // all of it: no split
+                const int32_t ny = static_cast<int32_t>(bstart.size());
+                bstart.push_back(bstart[y]);
+                bend.push_back(bstart[y] + marked);
+                bmark.push_back(0);
+                bstart[y] += marked;
+                for (int32_t i = bstart[ny]; i < bend[ny]; ++i) blk[elems[i]] = ny;
+                const bool smaller_new = marked <= bend[y] - bstart[y];
+                if (in_work[y]) {
+                    in_work.push_back(1);
+                    work.push_back(ny);
+                } else {
+                    in_work.push_back(0);
+                    const int32_t add = smaller_new ? ny : y;
+                    in_work[add] = 1;
+                    work.push_back(add);
+                }
+            }
+            touched.clear();
         }
     }
 
-    // Remap partitions so that start_state maps to minimal state 0
+    std::vector<int32_t> partition(blk.begin(), blk.begin() + S);
+    const int current_num_partitions = static_cast<int>(bstart.size());
+
+    // Remap partitions so that start_state maps to minimal state 0; the
+    // sink's block (only the sink) is the dead transition again.
     int old_start_part = partition[dfa.start_state];
     std::vector<int32_t> remap(current_num_partitions, -1);
     remap[old_start_part] = 0;
     int next_id = 1;
     for (int p = 0; p < current_num_partitions; ++p) {
-        if (p != old_start_part) {
+        if (p != old_start_part && p != blk[sink]) {
             remap[p] = next_id++;
         }
     }
 
     CompiledDfa min_dfa;
-    min_dfa.num_states = current_num_partitions;
+    min_dfa.num_states = next_id;
     min_dfa.start_state = 0;
     min_dfa.transition_table.assign(static_cast<size_t>(min_dfa.num_states) * 256, -1);
     min_dfa.is_accept_state.assign(min_dfa.num_states, false);
 
     for (int p = 0; p < current_num_partitions; ++p) {
-        int32_t rep_s = -1;
-        for (int32_t s = 0; s < dfa.num_states; ++s) {
-            if (partition[s] == p) {
-                rep_s = s;
-                break;
-            }
-        }
-        if (rep_s == -1) continue;
+        if (p == blk[sink]) continue;
+        const int32_t rep_s = elems[bstart[p]];   // any member stands for its block
 
         int32_t new_state = remap[p];
         min_dfa.is_accept_state[new_state] = dfa.is_accept_state[rep_s];

@@ -7,6 +7,7 @@
 #include "brotensor/runtime.h"
 #include "brotensor/tensor.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -614,9 +615,24 @@ void test_json_schema_bounds() {
     CHECK(whole(str, R"("")"));
     CHECK(whole(str, R"("hello")"));
     CHECK(!whole(str, R"("hello!")"));
-    CHECK(whole(str, R"("a\"b")"));   // an escape is one character
+    const std::string escaped = "\"a\\\"b\"";   // "a\"b": an escape is one character
+    CHECK(whole(str, escaped));
     CHECK(!whole(R"({"type": "string", "minLength": 2, "maxLength": 4})", R"("a")"));
     CHECK(whole(R"({"type": "string", "minLength": 2, "maxLength": 4})", R"("abcd")"));
+
+    // Long bounds: well past the matcher's 64-deep call stack, and fast to compile.
+    const std::string long_str = R"({"type": "string", "maxLength": 400})";
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(whole(long_str, "\"" + std::string(400, 'x') + "\""));
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("  maxLength 400: compiled and matched in %lld ms\n", static_cast<long long>(ms));
+    CHECK(ms < 500);
+    CHECK(whole(long_str, "\"" + std::string(300, 'x') + "\""));
+    CHECK(!whole(long_str, "\"" + std::string(401, 'x') + "\""));
+    std::string hundred = "[";
+    for (int i = 0; i < 100; ++i) hundred += (i ? "," : "") + std::to_string(i);
+    hundred += "]";
+    CHECK(whole(R"({"type": "array", "items": {"type": "integer"}, "maxItems": 100})", hundred));
 }
 
 int main() {
