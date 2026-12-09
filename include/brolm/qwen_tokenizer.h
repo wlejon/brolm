@@ -58,7 +58,9 @@ public:
     //   tokenizer.ggml.tokens   — array of vocab strings (id = index)
     //   tokenizer.ggml.merges   — array of "a b" merge pairs (priority order)
     //   tokenizer.ggml.token_type    — optional array of i32; type 3 (control)
-    //                                  ids are registered as special tokens
+    //                                  and 4 (user-defined: HF's added tokens,
+    //                                  <think> among them) ids are registered
+    //                                  as special tokens
     //   tokenizer.ggml.bos/eos/padding_token_id — optional u32
     // The standard Qwen3 specials (<|endoftext|>, <|im_start|>, <|im_end|>) are
     // auto-registered by name when present in the vocab. `extra_special_tokens`

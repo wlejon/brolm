@@ -328,12 +328,16 @@ Tokenizer Tokenizer::from_gguf(
         t.merge_ranks_.emplace(std::move(key), static_cast<std::int32_t>(i));
     }
 
-    // Optional token_type array: type 3 (CONTROL) ids become atomic specials.
+    // Optional token_type array: type 3 (CONTROL) and 4 (USER_DEFINED) ids
+    // become atomic specials. USER_DEFINED is how converters write HF's
+    // non-special added tokens (Qwen3's <think>, </think>, <tool_call>), which
+    // HF and llama.cpp both match whole; without it "<think>" BPE-splits.
     if (const auto* tt = f.find_meta("tokenizer.ggml.token_type")) {
         if (tt->type == gg::ValueType::Array &&
             tt->array_elem_type == gg::ValueType::I32) {
             for (std::size_t i = 0; i < tt->array.size() && i < tokens.size(); ++i) {
-                if (tt->array[i].scalar.i32 == 3) {
+                const std::int32_t type = tt->array[i].scalar.i32;
+                if (type == 3 || type == 4) {
                     t.specials_.add(tokens[i].str, static_cast<std::int32_t>(i));
                 }
             }

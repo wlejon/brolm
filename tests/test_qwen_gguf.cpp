@@ -116,6 +116,13 @@ int main() {
         std::string back = tok.decode(ids);
         CHECK(back == s);
     }
+    {
+        // Added tokens the GGUF marks USER_DEFINED (Qwen3's think tags) encode
+        // whole, as HF and llama.cpp do: one id each, not BPE pieces.
+        auto ids = tok.encode("<think>\n\n</think>");
+        CHECK(ids.size() == 3);
+        CHECK(tok.decode(ids) == "<think>\n\n</think>");
+    }
 
     // ── Config ────────────────────────────────────────────────────────────
     qwen::Qwen3Config cfg = qwen::Qwen3Config::from_gguf(f);
