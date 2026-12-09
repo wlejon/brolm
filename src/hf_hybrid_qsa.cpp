@@ -45,7 +45,7 @@ void Hybrid::indexer_tables(HyState& s, int L, Mode mode) {
         bt::copy_d2d(sin_all, s.len * half, s.isin, 0, ih);
         bt::copy_d2d(cos_all, g * R * half, s.gcos, 0, ih);
         bt::copy_d2d(sin_all, g * R * half, s.gsin, 0, ih);
-        s.sparse = true;
+        s.sparse = (s.len + 1) / R > a.ix_budget / R;
         return;
     }
     const int g0 = s.len / R, g1 = (s.len + L) / R;

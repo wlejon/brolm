@@ -5,8 +5,9 @@
 //       What the reader made of the checkpoint.
 //   brolm_hf generate <dir> --ids 1,2,3 [--new N]
 //       Greedy continuation of the token ids; prints the new ids.
-//   brolm_hf bench <dir> [--prompt N] [--new N] [--reps R]
-//       Prefill and decode timing over synthetic ids.
+//   brolm_hf bench <dir> [--prompt N] [--new N] [--reps R] [--profile]
+//       Prefill and decode timing over synthetic ids; --profile then
+//       prints brotensor's profile of one prefill and of the decode steps.
 //   brolm_hf encode <dir> --ids 1,2,3 | --ids-file ids.i32 [--out file.f32] [--bidirectional]
 //       Final hidden states (L x hidden, FP32).
 
@@ -14,6 +15,7 @@
 #include "brolm/detail/generate.h"
 
 #include "brotensor/ops.h"
+#include "brotensor/profile.h"
 #include "brotensor/runtime.h"
 #include "brotensor/tensor.h"
 
@@ -65,6 +67,7 @@ int run(int argc, char** argv) {
     const std::string dir = argv[2];
     std::string ids_s, out;
     int new_tokens = 32, prompt = 128, reps = 3;
+    bool profile = false;
     brolm::hf::LoadOptions opts;
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
@@ -81,6 +84,7 @@ int run(int argc, char** argv) {
         else if (a == "--new") new_tokens = std::stoi(next());
         else if (a == "--prompt") prompt = std::stoi(next());
         else if (a == "--reps") reps = std::stoi(next());
+        else if (a == "--profile") profile = true;
         else if (a == "--out") out = next();
         else if (a == "--bidirectional") opts.bidirectional = true;
         else if (a == "--bf16") opts.bf16 = true;
@@ -160,6 +164,17 @@ int run(int argc, char** argv) {
             }
         }
         std::printf("prefill %d tokens: %.2f ms; decode: %.3f ms/token\n", prompt, best_pre, best_dec);
+        if (profile) {
+            model->allocate_cache(prompt + new_tokens + 1);
+            bt::profile_begin();
+            model->forward_last(ids.data(), prompt, logits);
+            std::printf("--- prefill %d tokens\n%s", prompt, bt::profile_end(1).c_str());
+            int32_t tok = 1234;
+            model->forward_last(&tok, 1, logits);  // the warm step captures the graph
+            bt::profile_begin();
+            for (int s = 1; s < new_tokens; ++s) model->forward_last(&tok, 1, logits);
+            std::printf("--- decode, per token\n%s", bt::profile_end(new_tokens - 1).c_str());
+        }
         return 0;
     }
     throw std::runtime_error("unknown command " + cmd);

@@ -87,7 +87,7 @@ void Hybrid::make_state(HyState& s, int max_seq) const {
             bt::Tensor::zeros_on(dev, 1, a.S * a.H * (a.ple_conv_k - 1) * a.ngram, bt::Dtype::FP32));
     s.ctx.assign(static_cast<std::size_t>(std::max(0, a.ngram - 1)), a.eos);
     s.stage_f = bt::Tensor::zeros_on(dev, 1, a.H + static_cast<int>(ple.size()) * a.ple_dim, bt::Dtype::FP32);
-    s.stage_i = bt::Tensor::zeros_on(dev, 3, 1, bt::Dtype::INT32);
+    s.stage_i = bt::Tensor::zeros_on(dev, 4 + std::max(0, a.ix_ratio - 1), 1, bt::Dtype::INT32);
     s.cos_t = bt::Tensor::zeros_on(dev, 1, a.hd / 2, bt::Dtype::FP32);
     s.sin_t = bt::Tensor::zeros_on(dev, 1, a.hd / 2, bt::Dtype::FP32);
 }
@@ -125,7 +125,18 @@ void Hybrid::attention(HyState& s, const HyLayer& lw, std::size_t li, int L, Mod
         bt::scatter_rows(s.v, row, s.V[li]);
     }
     if (a.ix_heads > 0) indexer(s, lw, li, L, mode);
-    if (s.sparse) {
+    if (s.sparse && mode == Mode::Step) {
+        // the selection's rows gathered, then split-key flash decode over
+        // them: the tail slots name the unfinished group's rows (staged), and
+        // the staged count stops before the rows past the cache row
+        const int R = a.ix_ratio, n = s.sel.cols, full = n - (R - 1);
+        bt::copy_d2d(s.stage_i, 4, s.sel, full, R - 1);
+        const bt::Tensor ids = bt::Tensor::view(dev, s.sel.data, n, 1, bt::Dtype::INT32);
+        bt::gather_rows(s.K[li], ids, s.kg);
+        bt::gather_rows(s.V[li], ids, s.vg);
+        bt::flash_attention_decode_len(s.qn, s.kg, s.vg, static_cast<const int32_t*>(s.stage_i.data) + 3, a.n_q,
+                                       a.n_kv, s.attn);
+    } else if (s.sparse) {
         bt::attention_indexed(s.qn, s.K[li], s.V[li], s.sel, a.n_q, a.n_kv, s.attn);
     } else if (mode == Mode::Prefill) {
         bt::flash_attention_decode(s.qn, s.K[li], s.V[li], s.len + L, a.n_q, a.n_kv, s.attn);
@@ -284,8 +295,10 @@ void Hybrid::step(HyState& s, const int32_t* tok, bt::Tensor& logits) {
     std::vector<float> rows;
     host_rows(s, tok, 1, rows);
     s.stage_f.copy_from_host_raw(rows.data(), rows.size() * sizeof(float));
-    const int32_t si[3] = {pos, pos + 1, pos / std::max(1, a.ix_ratio)};
-    s.stage_i.copy_from_host_raw(si, sizeof(si));
+    const int R = std::max(1, a.ix_ratio), cg = (pos + 1) / R;
+    std::vector<int32_t> si = {pos, pos + 1, pos / R, a.ix_budget / R * R + (pos + 1) % R};
+    for (int t = 0; t < R - 1; ++t) si.push_back(std::min(cg * R + t, pos));
+    s.stage_i.copy_from_host_raw(si.data(), si.size() * sizeof(int32_t));
     ensure_rope(pos + 1);
     bt::copy_d2d(cos_all, pos * half, s.cos_t, 0, half);
     bt::copy_d2d(sin_all, pos * half, s.sin_t, 0, half);
@@ -294,6 +307,8 @@ void Hybrid::step(HyState& s, const int32_t* tok, bt::Tensor& logits) {
     s.cos_cur = bt::Tensor::view(dev, s.cos_t.data, 1, half, bt::Dtype::FP32);
     s.sin_cur = bt::Tensor::view(dev, s.sin_t.data, 1, half, bt::Dtype::FP32);
     indexer_tables(s, 1, Mode::Step);
+    if (s.captured && s.graph_sparse != s.sparse) s.captured = false;
+    s.graph_sparse = s.sparse;
     auto body = [&] {
         run(s, s.stage_f, 1, Mode::Step);
         lin(lm_head, s.x, s.logits);

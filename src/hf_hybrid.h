@@ -125,12 +125,16 @@ struct HyState {
     bt::Tensor iq, iqn, ik, gin, gm, gmn, sc, scs, sc32, sel, wsum, pos_d;
     bt::Tensor icos, isin, gcos, gsin;
     bool sparse = false;  // this forward's full layers attend over the selection
+    bt::Tensor kg, vg;    // a sparse step's selected cache rows
 
     // the captured one-token step: it shares the scratch above, so a prefill
-    // (which resizes it) drops the graph and the next step captures anew
-    bool captured = false;
+    // (which resizes it) drops the graph and the next step captures anew, as
+    // does the step that first attends sparsely
+    bool captured = false, graph_sparse = false;
     bt::CudaGraph graph;
-    // [embedding row | PLE rows] FP32; [cache row, attention length, its group] INT32
+    // [embedding row | PLE rows] FP32; INT32 [cache row, attention length,
+    // its group, the sparse step's selected count, then the ratio - 1 rows
+    // from its unfinished group (clamped to the cache row)]
     bt::Tensor stage_f, stage_i;
 };
 
