@@ -267,6 +267,21 @@ std::unique_ptr<Hybrid> Hybrid::build(const HfConfig& cfg, const Tensors& t, Arc
         for (int j = 0; j < HD; ++j) g_rows.push_back(h * 2 * HD + HD + j);
     }
     const std::vector<int32_t> k_rows = rot_rows(a.n_kv, HD, a.rot, HD, 0);
+    std::vector<int32_t> ix_perm, ixq_rows, ixk_rows;
+    if (a.ix_heads > 0) {
+        if (cfg.integer({"indexer_kv_heads"}, 1) != 1) fail("hybrid: the QSA indexer must have one key head");
+        if (a.ix_hd > HD || a.rot > a.ix_hd || a.ix_ratio < 1 || a.ix_budget % a.ix_ratio != 0 ||
+            a.ix_budget + a.ix_ratio - 1 > 4096)
+            fail("hybrid: unsupported QSA indexer sizes");
+        ix_perm = rot_rows(1, a.ix_hd, a.rot, a.ix_hd, 0);
+        ixq_rows = rot_rows(a.ix_heads, a.ix_hd, a.rot, a.ix_hd, 0);
+        ixk_rows = rot_rows(1, a.ix_hd, a.rot, a.ix_hd, a.ix_heads * a.ix_hd);
+        std::vector<float> m(static_cast<std::size_t>(a.ix_hd) * a.ix_ratio * a.ix_hd, 0.0f);
+        for (int r = 0; r < a.ix_hd; ++r)
+            for (int o = 0; o < a.ix_ratio; ++o)
+                m[static_cast<std::size_t>(r) * a.ix_ratio * a.ix_hd + o * a.ix_hd + r] = 1.0f / a.ix_ratio;
+        y->ix_mean = rd.matmul(m, a.ix_hd, a.ix_ratio * a.ix_hd, false);
+    }
 
     y->layers.resize(static_cast<std::size_t>(a.layers));
     for (int i = 0; i < a.layers; ++i) {
@@ -284,6 +299,14 @@ std::unique_ptr<Hybrid> Hybrid::build(const HfConfig& cfg, const Tensors& t, Arc
             lw.o = rd.mm(rd.L(i, "self_attn.o_proj.weight"), H, a.n_q * HD);
             lw.q_norm = rd.gain(rd.L(i, "self_attn.q_norm.weight"), HD, 1.0f, &hd_perm);
             lw.k_norm = rd.gain(rd.L(i, "self_attn.k_norm.weight"), HD, 1.0f, &hd_perm);
+            if (a.ix_heads > 0) {
+                const Entry& ip = rd.L(i, "self_attn.indexer.index_qk_proj.weight");
+                const int IX = a.ix_hd, total = (a.ix_heads + 1) * IX;
+                lw.ix_q = rd.mm(ip, total, H, &ixq_rows);
+                lw.ix_k = rd.mm(ip, total, H, &ixk_rows);
+                lw.ix_qn = rd.gain(rd.L(i, "self_attn.indexer.q_layernorm.weight"), IX, 1.0f, &ix_perm);
+                lw.ix_kn = rd.gain(rd.L(i, "self_attn.indexer.k_layernorm.weight"), IX, 1.0f, &ix_perm);
+            }
         } else {
             const int KD = a.lk_heads * a.lk_dim, VD = a.lv_heads * a.lv_dim, C = 2 * KD + VD;
             lw.qkv = rd.mm(rd.L(i, "linear_attn.in_proj_qkv.weight"), C, H);

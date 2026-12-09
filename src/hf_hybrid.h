@@ -22,6 +22,30 @@
 
 namespace brolm::hf {
 
+namespace hy {
+
+inline void lin(const bt::Tensor& W, const bt::Tensor& X, bt::Tensor& Y, const bt::Tensor* bias = nullptr) {
+    brolm::detail::linear_batched(W, bias, X, Y);
+}
+
+// `rows` x `cols` of t's storage from element `elem_off`, viewed in place.
+inline bt::Tensor flat_view(const bt::Tensor& t, std::size_t elem_off, int rows, int cols) {
+    return bt::Tensor::view(t.device,
+                            static_cast<char*>(t.data) + elem_off * static_cast<std::size_t>(bt::dtype_size_bytes(t.dtype)),
+                            rows, cols, t.dtype);
+}
+
+// RMS norm of each hd-wide head of X with one gain.
+inline void headnorm(const bt::Tensor& X, int heads, int hd, const bt::Tensor& g, float eps, bt::Tensor& Y) {
+    const bt::Tensor xv = bt::Tensor::view(X.device, X.data, X.rows * heads, hd, X.dtype);
+    const int rows = X.rows;
+    bt::rms_norm_forward(xv, g, eps, Y);
+    Y.rows = rows;
+    Y.cols = heads * hd;
+}
+
+}  // namespace hy
+
 struct HyArch {
     int H = 0, layers = 0, vocab = 0, S = 0, lowrank = 0;
     float eps = 1e-6f;
@@ -62,6 +86,9 @@ struct HyLayer {
     // full attention: q (rotary rows interleaved), its output gate, k, v, o;
     // the head norms' gains (FP32, 1 + w, permuted like q / k)
     bt::Tensor q, gate, k, v, o, q_norm, k_norm;
+    // its QSA indexer: query and key projections (rotary rows interleaved),
+    // their norms' gains (FP32, 1 + w, permuted alike)
+    bt::Tensor ix_q, ix_k, ix_qn, ix_kn;
     // Gated DeltaNet: projections, the depthwise conv (C, K) FP32, A_log and
     // the output norm's gain (FP32), dt_bias (the a projection's bias)
     bt::Tensor qkv, z, a, b, out, conv, A_log, dt_bias, norm;
@@ -82,6 +109,7 @@ struct HyPle {
 struct HyState {
     int max_seq = 0, len = 0;
     std::vector<bt::Tensor> K, V;          // per layer (full only)
+    std::vector<bt::Tensor> ixk, ixg;      // the indexer's raw keys (max_seq, ix_hd), its group keys (groups, ix_hd)
     std::vector<bt::Tensor> conv, rec;     // per layer (linear only)
     std::vector<bt::Tensor> ple_conv;      // per PLE layer
     std::vector<int32_t> ctx;              // the last ngram - 1 tokens (eos-padded)
@@ -92,11 +120,18 @@ struct HyState {
     bt::Tensor rl, rl32, idx, wt, y1, y2;
     bt::Tensor pe, pk, pkn, pv, pqn, pg, pgn, pncl, pcv, pseq, pg32;
     bt::Tensor emb, logits, cos_t, sin_t, cos_cur, sin_cur;
+    // the indexer's: query, key, group means, scores, selection; its rotary
+    // tables (the first ix_hd / 2 columns) at the rows' and the groups' positions
+    bt::Tensor iq, iqn, ik, gin, gm, gmn, sc, scs, sc32, sel, wsum, pos_d;
+    bt::Tensor icos, isin, gcos, gsin;
+    bool sparse = false;  // this forward's full layers attend over the selection
 
-    // the captured one-token step
+    // the captured one-token step: it shares the scratch above, so a prefill
+    // (which resizes it) drops the graph and the next step captures anew
     bool captured = false;
     bt::CudaGraph graph;
-    bt::Tensor stage_f, stage_i;  // [embedding row | PLE rows] FP32; [cache row, attention length] INT32
+    // [embedding row | PLE rows] FP32; [cache row, attention length, its group] INT32
+    bt::Tensor stage_f, stage_i;
 };
 
 struct Hybrid {
@@ -114,6 +149,7 @@ struct Hybrid {
     std::vector<float> inv_freq;  // rot / 2 frequencies, 0 past them
     bt::Tensor cos_all, sin_all;  // (rope_cap, hd / 2)
     int rope_cap = 0;
+    bt::Tensor ix_mean;           // (ix_hd, ratio * ix_hd): a group's mean key
 
     // config.json says the checkpoint is a hybrid of this kind.
     static bool detect(const impl::HfConfig& cfg, const impl::Tensors& t);
@@ -137,6 +173,12 @@ private:
     void run(HyState& s, const bt::Tensor& in, int L, Mode mode);
     void hyper_in(HyState& s, const HyLayer::Hc& hc, bool inject);
     void attention(HyState& s, const HyLayer& lw, std::size_t li, int L, Mode mode);
+    // The QSA indexer of a full layer: appends the rows' keys, compresses the
+    // groups they complete, and when s.sparse selects each row's cache rows
+    // into s.sel. The rotary tables of the rows / groups are in place.
+    void indexer(HyState& s, const HyLayer& lw, std::size_t li, int L, Mode mode);
+    // Before a forward of L rows: the indexer's rotary tables (Prefill), s.sparse.
+    void indexer_tables(HyState& s, int L, Mode mode);
     void linear_attention(HyState& s, const HyLayer& lw, std::size_t li, int L);
     void experts(HyState& s, const HyLayer& lw, int L);
     void ple_layer(HyState& s, const HyPle& p, std::size_t pi, int L, const bt::Tensor& rows);

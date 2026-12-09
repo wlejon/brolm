@@ -17,24 +17,9 @@ namespace {
 
 constexpr int kChunk = 4096;
 
-void lin(const bt::Tensor& W, const bt::Tensor& X, bt::Tensor& Y, const bt::Tensor* bias = nullptr) {
-    brolm::detail::linear_batched(W, bias, X, Y);
-}
-
-// RMS norm of each hd-wide head of X with one gain.
-void headnorm(const bt::Tensor& X, int heads, int hd, const bt::Tensor& g, float eps, bt::Tensor& Y) {
-    const bt::Tensor xv = bt::Tensor::view(X.device, X.data, X.rows * heads, hd, X.dtype);
-    const int rows = X.rows;
-    bt::rms_norm_forward(xv, g, eps, Y);
-    Y.rows = rows;
-    Y.cols = heads * hd;
-}
-
-bt::Tensor flat_view(const bt::Tensor& t, std::size_t elem_off, int rows, int cols) {
-    return bt::Tensor::view(t.device,
-                            static_cast<char*>(t.data) + elem_off * static_cast<std::size_t>(bt::dtype_size_bytes(t.dtype)),
-                            rows, cols, t.dtype);
-}
+using hy::flat_view;
+using hy::headnorm;
+using hy::lin;
 
 // A depthwise causal conv over L rows (L, C) FP32 against its rolling state.
 void conv_rows(const bt::Tensor& X, const bt::Tensor& W, int C, int K, int dil, int L, bt::Tensor& state,
@@ -77,6 +62,8 @@ void Hybrid::make_state(HyState& s, int max_seq) const {
     const std::size_t n = static_cast<std::size_t>(a.layers);
     s.K.resize(n);
     s.V.resize(n);
+    s.ixk.resize(n);
+    s.ixg.resize(n);
     s.conv.resize(n);
     s.rec.resize(n);
     const int C = 2 * a.lk_heads * a.lk_dim + a.lv_heads * a.lv_dim;
@@ -85,6 +72,11 @@ void Hybrid::make_state(HyState& s, int max_seq) const {
             if (max_seq == 0) continue;
             s.K[i] = bt::Tensor::zeros_on(dev, max_seq, a.n_kv * a.hd, dt);
             s.V[i] = bt::Tensor::zeros_on(dev, max_seq, a.n_kv * a.hd, dt);
+            if (a.ix_heads > 0) {
+                const int groups = max_seq / a.ix_ratio + 1;
+                s.ixk[i] = bt::Tensor::zeros_on(dev, groups * a.ix_ratio, a.ix_hd, dt);
+                s.ixg[i] = bt::Tensor::zeros_on(dev, groups, a.ix_hd, dt);
+            }
         } else {
             s.conv[i] = bt::Tensor::zeros_on(dev, 1, C * (a.conv_k - 1), bt::Dtype::FP32);
             s.rec[i] = bt::Tensor::zeros_on(dev, a.lv_heads, a.lv_dim * a.lk_dim, bt::Dtype::FP32);
@@ -95,7 +87,7 @@ void Hybrid::make_state(HyState& s, int max_seq) const {
             bt::Tensor::zeros_on(dev, 1, a.S * a.H * (a.ple_conv_k - 1) * a.ngram, bt::Dtype::FP32));
     s.ctx.assign(static_cast<std::size_t>(std::max(0, a.ngram - 1)), a.eos);
     s.stage_f = bt::Tensor::zeros_on(dev, 1, a.H + static_cast<int>(ple.size()) * a.ple_dim, bt::Dtype::FP32);
-    s.stage_i = bt::Tensor::zeros_on(dev, 2, 1, bt::Dtype::INT32);
+    s.stage_i = bt::Tensor::zeros_on(dev, 3, 1, bt::Dtype::INT32);
     s.cos_t = bt::Tensor::zeros_on(dev, 1, a.hd / 2, bt::Dtype::FP32);
     s.sin_t = bt::Tensor::zeros_on(dev, 1, a.hd / 2, bt::Dtype::FP32);
 }
@@ -127,11 +119,17 @@ void Hybrid::attention(HyState& s, const HyLayer& lw, std::size_t li, int L, Mod
     lin(lw.v, s.x, s.v);
     if (mode == Mode::Prefill) {
         bt::kv_cache_append(s.kn, s.v, s.len, s.K[li], s.V[li]);
-        bt::flash_attention_decode(s.qn, s.K[li], s.V[li], s.len + L, a.n_q, a.n_kv, s.attn);
     } else {
         const bt::Tensor row = flat_view(s.stage_i, 0, 1, 1);
         bt::scatter_rows(s.kn, row, s.K[li]);
         bt::scatter_rows(s.v, row, s.V[li]);
+    }
+    if (a.ix_heads > 0) indexer(s, lw, li, L, mode);
+    if (s.sparse) {
+        bt::attention_indexed(s.qn, s.K[li], s.V[li], s.sel, a.n_q, a.n_kv, s.attn);
+    } else if (mode == Mode::Prefill) {
+        bt::flash_attention_decode(s.qn, s.K[li], s.V[li], s.len + L, a.n_q, a.n_kv, s.attn);
+    } else {
         bt::flash_attention_decode_len(s.qn, s.K[li], s.V[li], static_cast<const int32_t*>(s.stage_i.data) + 1,
                                        a.n_q, a.n_kv, s.attn);
     }
@@ -259,6 +257,9 @@ void Hybrid::forward(HyState& s, const int32_t* ids, int L, bool last_only, bt::
         ensure_rope(s.len + n);
         s.cos_cur = impl::row_view(cos_all, s.len, n);
         s.sin_cur = impl::row_view(sin_all, s.len, n);
+        indexer_tables(s, n, Mode::Prefill);
+        s.captured = false;  // the step graph holds this scratch's old buffers
+        s.graph = bt::CudaGraph{};
         run(s, s.emb, n, Mode::Prefill);
         s.len += n;
         if (hidden) {
@@ -283,13 +284,16 @@ void Hybrid::step(HyState& s, const int32_t* tok, bt::Tensor& logits) {
     std::vector<float> rows;
     host_rows(s, tok, 1, rows);
     s.stage_f.copy_from_host_raw(rows.data(), rows.size() * sizeof(float));
-    const int32_t si[2] = {pos, pos + 1};
+    const int32_t si[3] = {pos, pos + 1, pos / std::max(1, a.ix_ratio)};
     s.stage_i.copy_from_host_raw(si, sizeof(si));
     ensure_rope(pos + 1);
     bt::copy_d2d(cos_all, pos * half, s.cos_t, 0, half);
     bt::copy_d2d(sin_all, pos * half, s.sin_t, 0, half);
-    s.cos_cur = s.cos_t;
-    s.sin_cur = s.sin_t;
+    // views, not copies (Tensor's copy-assign deep-copies): the graph reads
+    // the staged tables each replay
+    s.cos_cur = bt::Tensor::view(dev, s.cos_t.data, 1, half, bt::Dtype::FP32);
+    s.sin_cur = bt::Tensor::view(dev, s.sin_t.data, 1, half, bt::Dtype::FP32);
+    indexer_tables(s, 1, Mode::Step);
     auto body = [&] {
         run(s, s.stage_f, 1, Mode::Step);
         lin(lm_head, s.x, s.logits);
