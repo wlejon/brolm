@@ -157,29 +157,33 @@ void Hybrid::linear_attention(HyState& s, const HyLayer& lw, std::size_t li, int
     bt::cast(s.lqkv, s.lqkv32, bt::Dtype::FP32);
     conv_rows(s.lqkv32, lw.conv, C, a.conv_k, 1, L, s.conv[li], s.lncl, s.pcv, s.lconv);
     bt::silu_forward(s.lconv, s.lconv);
-    brolm::detail::resize_like(s.lq, L, KD, bt::Dtype::FP32, dev);
-    brolm::detail::resize_like(s.lk, L, KD, bt::Dtype::FP32, dev);
-    brolm::detail::resize_like(s.lv, L, VD, bt::Dtype::FP32, dev);
-    bt::copy_d2d_strided(s.lconv, 0, C, s.lq, 0, KD, KD, L);
-    bt::copy_d2d_strided(s.lconv, KD, C, s.lk, 0, KD, KD, L);
-    bt::copy_d2d_strided(s.lconv, 2 * KD, C, s.lv, 0, VD, VD, L);
-    bt::l2_norm_forward(s.lq, a.lk_dim, a.lk_heads, 1e-6f, s.lq);
-    bt::l2_norm_forward(s.lk, a.lk_dim, a.lk_heads, 1e-6f, s.lk);
-    bt::scale_inplace(s.lq, 1.0f / std::sqrt(static_cast<float>(a.lk_dim)));
-    const bt::Tensor* qr = &s.lq;
-    const bt::Tensor* kr = &s.lk;
-    if (rep > 1) {  // k-head hk serves v-heads hk*rep .. hk*rep+rep-1
-        brolm::detail::resize_like(s.lqe, L, KV, bt::Dtype::FP32, dev);
-        brolm::detail::resize_like(s.lke, L, KV, bt::Dtype::FP32, dev);
-        for (int hk = 0; hk < a.lk_heads; ++hk)
-            for (int r = 0; r < rep; ++r) {
-                const int hv = hk * rep + r;
-                bt::copy_d2d_strided(s.lq, hk * a.lk_dim, KD, s.lqe, hv * a.lk_dim, KV, a.lk_dim, L);
-                bt::copy_d2d_strided(s.lk, hk * a.lk_dim, KD, s.lke, hv * a.lk_dim, KV, a.lk_dim, L);
+    // q and k one head per row, each v-head's k-head (hk serves v-heads
+    // hk*rep .. hk*rep+rep-1) gathered from the conv's rows of lk_dim
+    if (s.lrep_rows != L) {
+        const int per = C / a.lk_dim;
+        std::vector<int32_t> qi(static_cast<std::size_t>(L) * a.lv_heads), ki(qi.size());
+        for (int l = 0; l < L; ++l)
+            for (int hv = 0; hv < a.lv_heads; ++hv) {
+                qi[static_cast<std::size_t>(l) * a.lv_heads + hv] = l * per + hv / rep;
+                ki[static_cast<std::size_t>(l) * a.lv_heads + hv] = l * per + a.lk_heads + hv / rep;
             }
-        qr = &s.lqe;
-        kr = &s.lke;
+        s.lqi = bt::Tensor::from_raw_bytes_on(dev, qi.data(), L * a.lv_heads, 1, bt::Dtype::INT32, qi.size() * 4);
+        s.lki = bt::Tensor::from_raw_bytes_on(dev, ki.data(), L * a.lv_heads, 1, bt::Dtype::INT32, ki.size() * 4);
+        s.lrep_rows = L;
     }
+    const bt::Tensor heads = bt::Tensor::view(dev, s.lconv.data, L * (C / a.lk_dim), a.lk_dim, bt::Dtype::FP32);
+    for (auto [idx, out] : {std::pair{&s.lqi, &s.lqe}, std::pair{&s.lki, &s.lke}}) {
+        brolm::detail::resize_like(*out, L, KV, bt::Dtype::FP32, dev);
+        bt::Tensor rows = bt::Tensor::view(dev, out->data, L * a.lv_heads, a.lk_dim, bt::Dtype::FP32);
+        bt::gather_rows(heads, *idx, rows);
+    }
+    brolm::detail::resize_like(s.lv, L, VD, bt::Dtype::FP32, dev);
+    bt::copy_d2d_strided(s.lconv, 2 * KD, C, s.lv, 0, VD, VD, L);
+    bt::l2_norm_forward(s.lqe, a.lk_dim, a.lv_heads, 1e-6f, s.lqe);
+    bt::l2_norm_forward(s.lke, a.lk_dim, a.lv_heads, 1e-6f, s.lke);
+    bt::scale_inplace(s.lqe, 1.0f / std::sqrt(static_cast<float>(a.lk_dim)));
+    const bt::Tensor* qr = &s.lqe;
+    const bt::Tensor* kr = &s.lke;
     lin(lw.a, s.x, s.la, &lw.dt_bias);  // a_raw = a + dt_bias
     bt::cast(s.la, s.la32, bt::Dtype::FP32);
     lin(lw.b, s.x, s.lb);

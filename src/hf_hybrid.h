@@ -116,7 +116,9 @@ struct HyState {
 
     // scratch
     bt::Tensor h, hn, d, u, x, inj, q, g, k, v, attn, o, qn, kn;
-    bt::Tensor lqkv, lqkv32, lncl, lconv, lq, lk, lv, lqe, lke, la, la32, lb, lb32, lO, lOn, lz, lz32, lo16;
+    bt::Tensor lqkv, lqkv32, lncl, lconv, lv, lqe, lke, la, la32, lb, lb32, lO, lOn, lz, lz32, lo16;
+    bt::Tensor lqi, lki;  // the conv rows each (row, v-head)'s q and k come from, for lrep_rows rows
+    int lrep_rows = -1;
     bt::Tensor rl, rl32, idx, wt, y1, y2;
     bt::Tensor pe, pk, pkn, pv, pqn, pg, pgn, pncl, pcv, pseq, pg32;
     bt::Tensor emb, logits, cos_t, sin_t, cos_cur, sin_cur;
