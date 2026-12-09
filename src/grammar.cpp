@@ -305,6 +305,30 @@ Grammar Grammar::exact(const std::string& str) {
 
 namespace {
 
+// Non-negative integer keyword of a schema node, or -1 when absent.
+long schema_count(const brotensor::json::Value& schema, const char* key) {
+    if (!schema.is_object() || !schema.contains(key) || !schema.at(key).is_number()) return -1;
+    const double v = schema.at(key).as_number();
+    return v < 0 ? -1 : static_cast<long>(v);
+}
+
+// `min` to `max` (max < 0: unbounded) repetitions of `item` joined by `sep`,
+// as plain BNF: the required ones in a row, then the optional ones nested,
+// so the grammar never admits more than `max`.
+std::string bounded_list(const std::string& item, const std::string& sep, long min, long max) {
+    if (max == 0) return "";
+    std::string out = item;
+    for (long i = 1; i < std::max(min, 1L); ++i) out += " " + sep + " " + item;
+    if (max < 0) {
+        out += " (" + sep + " " + item + ")*";
+    } else {
+        std::string tail;
+        for (long i = std::max(min, 1L); i < max; ++i) tail = "(" + sep + " " + item + (tail.empty() ? "" : " " + tail) + ")?";
+        if (!tail.empty()) out += " " + tail;
+    }
+    return min <= 0 ? "(" + out + ")?" : out;
+}
+
 std::string json_schema_node_to_bnf(const brotensor::json::Value& schema,
                                     std::ostringstream& bnf_out,
                                     int& rule_counter) {
@@ -338,6 +362,10 @@ std::string json_schema_node_to_bnf(const brotensor::json::Value& schema,
             std::string pat = schema.at("pattern").as_string();
             // Wrap regex pattern with quotes
             bnf_out << rule_name << " ::= \"\\\"\" (" << pat << ") \"\\\"\"\n";
+        } else if (schema_count(schema, "maxLength") >= 0 || schema_count(schema, "minLength") > 0) {
+            const long mx = schema_count(schema, "maxLength");
+            const long mn = std::max(0L, schema_count(schema, "minLength"));
+            bnf_out << rule_name << " ::= \"\\\"\" " << bounded_list("strchar", "", mn, mx) << " \"\\\"\"\n";
         } else {
             bnf_out << rule_name << " ::= string\n";
         }
@@ -354,7 +382,9 @@ std::string json_schema_node_to_bnf(const brotensor::json::Value& schema,
         if (schema.is_object() && schema.contains("items")) {
             item_rule = json_schema_node_to_bnf(schema.at("items"), bnf_out, rule_counter);
         }
-        bnf_out << rule_name << " ::= \"[\" ws (" << item_rule << " (ws \",\" ws " << item_rule << ")*)? ws \"]\"\n";
+        const long mn = std::max(0L, schema_count(schema, "minItems"));
+        const long mx = schema_count(schema, "maxItems");
+        bnf_out << rule_name << " ::= \"[\" ws " << bounded_list(item_rule, "ws \",\" ws", mn, mx) << " ws \"]\"\n";
     } else if (type == "object") {
         if (schema.is_object() && schema.contains("properties")) {
             const auto& props = schema.at("properties").as_object();
@@ -402,7 +432,8 @@ Grammar Grammar::json_schema(const std::string& schema_json) {
             "pair    ::= string ws \":\" ws value\n" +
             "value   ::= object | array | string | number | boolean | null\n" +
             "array   ::= \"[\" ws (value (ws \",\" ws value)*)? ws \"]\"\n" +
-            "string  ::= \"\\\"\" ([^\"\\\\] | \"\\\\\" ([\"\\\\/bfnrt] | \"u\" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F]))* \"\\\"\"\n" +
+            "string  ::= \"\\\"\" strchar* \"\\\"\"\n" +
+            "strchar ::= [^\"\\\\] | \"\\\\\" ([\"\\\\/bfnrt] | \"u\" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])\n" +
             "integer ::= \"-\"? (\"0\" | [1-9] [0-9]*)\n" +
             "number  ::= \"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ([eE] [+-]? [0-9]+)?\n" +
             "boolean ::= \"true\" | \"false\"\n" +

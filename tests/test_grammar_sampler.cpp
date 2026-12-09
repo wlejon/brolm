@@ -587,9 +587,42 @@ void test_streaming_generation() {
 
 // ─── Main ────────────────────────────────────────────────────────────────────
 
+// minItems / maxItems bound an array; minLength / maxLength bound a string.
+void test_json_schema_bounds() {
+    std::printf("Running test_json_schema_bounds...\n");
+    const std::string arr = R"({"type": "array", "items": {"enum": ["a", "b"]}, "minItems": 2, "maxItems": 3})";
+    auto whole = [](const std::string& schema, const std::string& text) {
+        auto g = brolm::Grammar::json_schema(schema);
+        return g.accept(text) && g.is_accepted();
+    };
+    CHECK(!whole(arr, R"(["a"])"));
+    CHECK(whole(arr, R"(["a", "b"])"));
+    CHECK(whole(arr, R"(["a","b","a"])"));
+    CHECK(!whole(arr, R"(["a","b","a","b"])"));
+    {
+        auto g = brolm::Grammar::json_schema(arr);
+        CHECK(g.accept(R"(["a","b","a")"));
+        CHECK(!g.can_accept(","));   // a fourth item can't even start
+    }
+    CHECK(!whole(arr, "[]"));
+    CHECK(whole(R"({"type": "array", "maxItems": 0})", "[]"));
+    CHECK(whole(R"({"type": "array", "items": {"type": "integer"}, "minItems": 0, "maxItems": 2})", "[]"));
+    CHECK(!whole(R"({"type": "array", "items": {"type": "integer"}, "maxItems": 2})", "[1,2,3]"));
+    CHECK(whole(R"({"type": "array", "items": {"type": "integer"}, "minItems": 1})", "[1,2,3,4,5,6,7,8]"));
+
+    const std::string str = R"({"type": "string", "maxLength": 5})";
+    CHECK(whole(str, R"("")"));
+    CHECK(whole(str, R"("hello")"));
+    CHECK(!whole(str, R"("hello!")"));
+    CHECK(whole(str, R"("a\"b")"));   // an escape is one character
+    CHECK(!whole(R"({"type": "string", "minLength": 2, "maxLength": 4})", R"("a")"));
+    CHECK(whole(R"({"type": "string", "minLength": 2, "maxLength": 4})", R"("abcd")"));
+}
+
 int main() {
     try {
         brotensor::init();
+        test_json_schema_bounds();
 
         test_grammar_regex();
         test_grammar_bnf();
