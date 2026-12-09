@@ -1,13 +1,12 @@
 // brolm::hf's hybrid stack — reading the checkpoint: the config, the weights
 // (norm gains folded to FP32, the rotary rows interleaved, the hyper-
-// connection scales folded in, the experts quantized on the host across
-// threads), the host embedding tables.
+// connection scales folded in, the experts uploaded as stored and quantized
+// on the device), the host embedding tables.
 
 #include "hf_hybrid.h"
 
 #include <algorithm>
 #include <cmath>
-#include <thread>
 
 namespace brolm::hf {
 
@@ -44,25 +43,8 @@ std::vector<int64_t> i64s(const Entry& e) {
     return out;
 }
 
-// fn(i0, i1) over [0, n) split across the machine's threads.
-template <class F>
-void parallel(int64_t n, F fn) {
-    const int64_t T = std::max<int64_t>(1, std::min<int64_t>(n, std::thread::hardware_concurrency()));
-    std::vector<std::thread> th;
-    for (int64_t t = 0; t < T; ++t) {
-        const int64_t i0 = n * t / T, i1 = n * (t + 1) / T;
-        th.emplace_back([=] { fn(i0, i1); });
-    }
-    for (auto& x : th) x.join();
-}
-
 std::size_t row_bytes(bt::Dtype q, int cols) {
     return static_cast<std::size_t>(cols / bt::dtype_block_size(q)) * bt::dtype_block_bytes(q);
-}
-
-void quantize_rows(bt::Dtype q, const float* src, int rows, int cols, uint8_t* dst) {
-    if (q == bt::Dtype::Q4_K) bt::quantize_q4k_host(src, rows, cols, dst);
-    else bt::quantize_q8_0_host(src, rows, cols, dst);
 }
 
 struct Reader {
@@ -98,16 +80,9 @@ struct Reader {
     }
     // A matmul weight from host rows: Q8_0 when `q8` (or forced), else the compute dtype.
     bt::Tensor matmul(const std::vector<float>& h, int rows, int cols, bool allow_q8 = true) const {
-        if (q8 && allow_q8 && cols % 32 == 0) {
-            std::vector<uint8_t> b(row_bytes(bt::Dtype::Q8_0, cols) * rows);
-            parallel(rows, [&](int64_t r0, int64_t r1) {
-                quantize_rows(bt::Dtype::Q8_0, h.data() + r0 * cols, static_cast<int>(r1 - r0), cols,
-                              b.data() + r0 * row_bytes(bt::Dtype::Q8_0, cols));
-            });
-            return bt::Tensor::from_raw_bytes_on(dev, b.data(), rows, cols, bt::Dtype::Q8_0, b.size());
-        }
         bt::Tensor f = bt::Tensor::from_host_on(dev, h.data(), rows, cols), out;
-        bt::cast(f, out, dt);
+        if (q8 && allow_q8 && cols % 32 == 0) bt::quantize_gguf(f, bt::Dtype::Q8_0, out);
+        else bt::cast(f, out, dt);
         return out;
     }
     // Rows `sel` of (rows, cols) entry x, scaled.
@@ -133,25 +108,26 @@ struct Reader {
         if (x.numel() != static_cast<int64_t>(E) * N * K) fail("hybrid: tensor '" + x.name() + "' has the wrong size");
         const bt::Dtype q = K % 256 == 0 ? bt::Dtype::Q4_K : bt::Dtype::Q8_0;
         if (K % 32 != 0) fail("hybrid: expert rows of " + std::to_string(K) + " are not whole Q8_0 blocks");
-        const std::size_t rb = row_bytes(q, K), eb = rb * N;
-        std::vector<uint8_t> b(eb * static_cast<std::size_t>(E + 1));
-        parallel(E + 1, [&](int64_t e0, int64_t e1) {
-            std::vector<float> w(static_cast<std::size_t>(N) * K);
-            for (int64_t ex = e0; ex < e1; ++ex) {
-                if (ex < E) {
-                    copy_f32(x, ex * N * K, static_cast<int64_t>(N) * K, w.data());
-                } else {
-                    int64_t at = 0;
-                    for (const Entry* s : shared) {
-                        copy_f32(*s, 0, s->numel(), w.data() + at);
-                        at += s->numel();
-                    }
-                    if (at != static_cast<int64_t>(N) * K) fail("hybrid: the shared expert's width differs from the experts'");
-                }
-                quantize_rows(q, w.data(), N, K, b.data() + ex * eb);
-            }
-        });
-        return bt::Tensor::from_raw_bytes_on(dev, b.data(), (E + 1) * N, K, q, b.size());
+        const std::size_t rb = row_bytes(q, K);
+        bt::Tensor out = bt::Tensor::empty_on(dev, (E + 1) * N, K, q);
+        // rows [r0, r0 + n) of `out` from an entry's raw rows, quantized on the device
+        auto put = [&](const Entry& src, int r0, int n) {
+            const st::TensorView& v = sv_of(src);
+            const bt::Dtype sd = v.dtype == st::Dtype::BF16  ? bt::Dtype::BF16
+                                 : v.dtype == st::Dtype::F16 ? bt::Dtype::FP16
+                                                             : bt::Dtype::FP32;
+            const bt::Tensor raw = bt::Tensor::from_raw_bytes_on(dev, v.data, n, K, sd, v.nbytes);
+            bt::Tensor dst = bt::Tensor::view(dev, static_cast<uint8_t*>(out.data) + r0 * rb, n, K, q);
+            bt::quantize_gguf(raw, q, dst);
+        };
+        put(x, 0, E * N);
+        int at = E * N;
+        for (const Entry* s : shared) {
+            put(*s, at, static_cast<int>(s->numel() / K));
+            at += static_cast<int>(s->numel() / K);
+        }
+        if (at != (E + 1) * N) fail("hybrid: the shared expert's width differs from the experts'");
+        return out;
     }
 };
 
@@ -399,6 +375,7 @@ std::unique_ptr<Hybrid> Hybrid::build(const HfConfig& cfg, const Tensors& t, Arc
     arch.has_lm_head = true;
     arch.layer_prefix = rd.base + "layers.";
     arch.layer_window.assign(static_cast<std::size_t>(a.layers), 0);
+    arch.max_positions = cfg.integer({"max_position_embeddings"}, 0);
     out_cfg.vocab_size = a.vocab;
     bt::sync_all();
     return y;
