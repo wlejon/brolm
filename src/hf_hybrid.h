@@ -1,0 +1,146 @@
+#pragma once
+
+// brolm::hf's hybrid stack: a decoder whose residual is hyper-connected
+// (S streams mixed into each sublayer's input and the output injected back
+// into every stream), whose layers alternate Gated DeltaNet linear attention
+// with gated full attention, whose MLPs are top-k mixtures of experts with a
+// shared expert, and whose chosen layers add hashed n-gram embeddings (PLE).
+// Qwen4 (qwen4_moe) is the checkpoint family. Not installed.
+//
+// The residual streams stay FP32; sublayers run at the compute dtype.
+// Expert weights are quantized at load (Q4_K, or Q8_0 where a row is not
+// whole 256-blocks), as are the other matmul weights of a checkpoint over
+// 8 B parameters (Q8_0). The token and n-gram embedding tables stay in the
+// memory-mapped checkpoint; their rows are gathered on the host.
+
+#include "hf_internal.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace brolm::hf {
+
+struct HyArch {
+    int H = 0, layers = 0, vocab = 0, S = 0, lowrank = 0;
+    float eps = 1e-6f;
+    std::vector<bool> full;  // per layer: full attention, else linear
+    // full attention
+    int n_q = 0, n_kv = 0, hd = 0, rot = 0;
+    float theta = 10000.0f;
+    // QSA indexer
+    int ix_heads = 0, ix_hd = 0, ix_budget = 0, ix_ratio = 1;
+    // Gated DeltaNet
+    int lk_heads = 0, lv_heads = 0, lk_dim = 0, lv_dim = 0, conv_k = 0;
+    bool norm_gate_sigmoid = true;
+    // experts
+    int E = 0, topk = 0, inter = 0;
+    bool norm_topk = true;
+    // PLE
+    std::vector<int> ple_layers;  // 0-based
+    int ngram = 0, heads_per_ngram = 0, ple_dim = 0, ple_conv_k = 0;
+    int eos = -1;
+};
+
+// An n-gram embedding: its hash parameters and its host table.
+struct HyNgram {
+    std::vector<int64_t> mult, vsize, offset;  // mult per n-gram position, vsize / offset per head
+    std::vector<const uint8_t*> shard;         // rows (BF16, or F32 when f32), `shard_rows` each
+    std::vector<int64_t> shard_rows;
+    bool f32 = false;
+    int head_dim = 0;
+};
+
+struct HyLayer {
+    bool full = false;
+    // hyper-connections before the attention and the MLP: the stream norm's
+    // gain (FP32, 1 + w), down (pre-scaled 1 / S), up, inject (pre-scaled 1 / S)
+    struct Hc {
+        bt::Tensor gamma, down, up, inject;
+    } ahc, mhc;
+    // full attention: q (rotary rows interleaved), its output gate, k, v, o;
+    // the head norms' gains (FP32, 1 + w, permuted like q / k)
+    bt::Tensor q, gate, k, v, o, q_norm, k_norm;
+    // Gated DeltaNet: projections, the depthwise conv (C, K) FP32, A_log and
+    // the output norm's gain (FP32), dt_bias (the a projection's bias)
+    bt::Tensor qkv, z, a, b, out, conv, A_log, dt_bias, norm;
+    // experts: router rows [E experts; shared gate], [gate; up] and down of
+    // the E experts and the shared one (expert E)
+    bt::Tensor router, gate_up, down;
+    // PLE (index into Hybrid::ple, or -1)
+    int ple = -1;
+};
+
+struct HyPle {
+    HyNgram ng;
+    bt::Tensor key, value, norm_key, norm_query, norm_conv, conv;  // norms FP32 (1 + w), conv (S*H, K) FP32
+};
+
+// One sequence's state: KV caches of the full layers, conv and recurrent
+// states of the linear ones, the PLE convs' states and the n-gram context.
+struct HyState {
+    int max_seq = 0, len = 0;
+    std::vector<bt::Tensor> K, V;          // per layer (full only)
+    std::vector<bt::Tensor> conv, rec;     // per layer (linear only)
+    std::vector<bt::Tensor> ple_conv;      // per PLE layer
+    std::vector<int32_t> ctx;              // the last ngram - 1 tokens (eos-padded)
+
+    // scratch
+    bt::Tensor h, hn, d, u, x, inj, q, g, k, v, attn, o, qn, kn;
+    bt::Tensor lqkv, lqkv32, lncl, lconv, lq, lk, lv, lqe, lke, la, la32, lb, lb32, lO, lOn, lz, lz32, lo16;
+    bt::Tensor rl, rl32, idx, wt, y1, y2;
+    bt::Tensor pe, pk, pkn, pv, pqn, pg, pgn, pncl, pcv, pseq, pg32;
+    bt::Tensor emb, logits, cos_t, sin_t, cos_cur, sin_cur;
+
+    // the captured one-token step
+    bool captured = false;
+    bt::CudaGraph graph;
+    bt::Tensor stage_f, stage_i;  // [embedding row | PLE rows] FP32; [cache row, attention length] INT32
+};
+
+struct Hybrid {
+    HyArch a;
+    bt::Dtype dt = bt::Dtype::FP16;
+    bt::Device dev;
+    // The checkpoint's files when the model owns them (loaded from a path):
+    // the embedding and n-gram tables point into their mappings.
+    std::vector<st::File> files;
+    const st::TensorView* embed = nullptr;  // (vocab, H)
+    bt::Tensor lm_head;
+    HyLayer::Hc mixer;  // the final stream mixer (no inject)
+    std::vector<HyLayer> layers;
+    std::vector<HyPle> ple;
+    std::vector<float> inv_freq;  // rot / 2 frequencies, 0 past them
+    bt::Tensor cos_all, sin_all;  // (rope_cap, hd / 2)
+    int rope_cap = 0;
+
+    // config.json says the checkpoint is a hybrid of this kind.
+    static bool detect(const impl::HfConfig& cfg, const impl::Tensors& t);
+    static std::unique_ptr<Hybrid> build(const impl::HfConfig& cfg, const impl::Tensors& t, Arch& arch,
+                                         Model::Config& out_cfg);
+
+    void make_state(HyState& s, int max_seq) const;
+    // Appends L tokens; `logits` := (1, vocab) for the last one, or (L, vocab).
+    void forward(HyState& s, const int32_t* ids, int L, bool last_only, bt::Tensor& logits,
+                 bt::Tensor* hidden);
+    void reset(HyState& s) const;
+
+private:
+    enum class Mode { Prefill, Step };
+    void ensure_rope(int n);
+    // Host rows: the embedding rows of ids (L, H) and each PLE layer's
+    // n-gram rows (L, ple_dim), appended to `out` FP32; advances s.ctx.
+    void host_rows(HyState& s, const int32_t* ids, int L, std::vector<float>& out) const;
+    void ngram_rows(const HyNgram& ng, const std::vector<int32_t>& hist, int L, float* out) const;
+    // `in` holds [embedding rows (L, H) | each PLE layer's rows (L, ple_dim)] FP32.
+    void run(HyState& s, const bt::Tensor& in, int L, Mode mode);
+    void hyper_in(HyState& s, const HyLayer::Hc& hc, bool inject);
+    void attention(HyState& s, const HyLayer& lw, std::size_t li, int L, Mode mode);
+    void linear_attention(HyState& s, const HyLayer& lw, std::size_t li, int L);
+    void experts(HyState& s, const HyLayer& lw, int L);
+    void ple_layer(HyState& s, const HyPle& p, std::size_t pi, int L, const bt::Tensor& rows);
+    void step(HyState& s, const int32_t* tok, bt::Tensor& logits);
+};
+
+}  // namespace brolm::hf

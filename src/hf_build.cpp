@@ -2,6 +2,7 @@
 // the compute dtype (quantized matmul weights keep their type), fused
 // projections split, RoPE rows permuted into brotensor's interleaved pairs.
 
+#include "hf_hybrid.h"
 #include "hf_internal.h"
 
 #include <algorithm>
@@ -162,6 +163,12 @@ bt::Tensor Loader::dequant(const bt::Tensor& raw, const std::string& n) const {
 using namespace impl;
 
 void Model::Impl::build(const HfConfig& cfg, const Tensors& t, const LoadOptions& opts, Config& out_cfg) {
+    if (Hybrid::detect(cfg, t)) {
+        hy = Hybrid::build(cfg, t, a, out_cfg);
+        dev = hy->dev;
+        dt = hy->dt;
+        return;
+    }
     const Layout L = read_layout(t, opts.stack);
     std::string roots[4];
     a = read_arch(cfg, t, L, roots, opts);

@@ -1,6 +1,7 @@
 // brolm::hf — the public surface: loading a checkpoint, a sequence's states,
 // and the forwards (the stack itself is hf_forward.cpp).
 
+#include "hf_hybrid.h"
 #include "hf_internal.h"
 
 #include <algorithm>
@@ -65,6 +66,7 @@ std::unique_ptr<Model> Model::load(const std::string& path_s, const LoadOptions&
     alias_gamma_beta(t);
     std::unique_ptr<Model> m(new Model());
     m->impl_->build(cfg, t, opts, m->config_);
+    if (m->impl_->hy) m->impl_->hy->files = std::move(t.st_owned);  // its host tables point into them
     return m;
 }
 
@@ -102,6 +104,12 @@ State Model::make_state(int max_seq_len, int beams) const {
     State::Impl& S = *s.impl_;
     S.max_seq = max_seq_len;
     S.beams = beams;
+    if (I.hy) {
+        if (beams != 1) fail("make_state: a hybrid model runs one hypothesis");
+        S.hy = std::make_shared<HyState>();
+        I.hy->make_state(*S.hy, max_seq_len);
+        return s;
+    }
     if (max_seq_len > 0) {
         const int kd = I.a.n_kv * I.a.head_dim;
         const int per = beams * max_seq_len;
@@ -119,6 +127,11 @@ State Model::make_state(int max_seq_len, int beams) const {
 
 void Model::truncate(State& s, int len) const {
     if (len < 0 || len > s.impl_->cache_len) fail("truncate: len out of range");
+    if (s.impl_->hy && len != s.impl_->cache_len) {
+        // Recurrent layers cannot roll back: only a reset to empty.
+        if (len != 0) fail("truncate: a hybrid model's state rolls back only to empty");
+        impl_->hy->reset(*s.impl_->hy);
+    }
     s.impl_->cache_len = len;
 }
 
@@ -155,6 +168,10 @@ void Model::step_beams(State& s, const int32_t* tokens, int n, bt::Tensor& logit
     Impl& I = *impl_;
     State::Impl& S = *s.impl_;
     if (n < 1 || n > S.beams) fail("step_beams: n must be in [1, beams]");
+    if (I.hy) {
+        forward_last(s, tokens, 1, logits);
+        return;
+    }
     I.check_room(S, 1);
     I.step(S, tokens, n, logits);
 }
@@ -185,6 +202,11 @@ void Model::set_memory(State& s, const bt::Tensor& memory) const {
 void Model::forward_last(State& s, const int32_t* ids, int L, bt::Tensor& logits) const {
     Impl& I = *impl_;
     State::Impl& S = *s.impl_;
+    if (I.hy) {
+        I.hy->forward(*S.hy, ids, L, true, logits, nullptr);
+        S.cache_len = S.hy->len;
+        return;
+    }
     I.check_room(S, L);
     if (L == 1 && S.beams == 1 && bt::graph_capture_available(I.dev)) {
         I.step(S, ids, 1, logits);
@@ -197,6 +219,11 @@ void Model::forward_last(State& s, const int32_t* ids, int L, bt::Tensor& logits
 void Model::forward(State& s, const int32_t* ids, int L, bt::Tensor& logits, bt::Tensor* hidden) const {
     Impl& I = *impl_;
     State::Impl& S = *s.impl_;
+    if (I.hy) {
+        I.hy->forward(*S.hy, ids, L, false, logits, hidden);
+        S.cache_len = S.hy->len;
+        return;
+    }
     I.check_room(S, L);
     I.embed_rows(S, ids, L, Impl::Mode::Prefill, S.cache_len);
     I.prefill(S, L, false, logits, hidden);
@@ -206,6 +233,7 @@ void Model::forward_embeds(State& s, const bt::Tensor& embeds, int L, bt::Tensor
                            bool last_only) const {
     Impl& I = *impl_;
     State::Impl& S = *s.impl_;
+    if (I.hy) fail("forward_embeds: a hybrid model's n-gram embeddings need token ids");
     I.check_room(S, L);
     if (embeds.rows != L || embeds.cols != I.a.hidden) fail("forward_embeds: embeds must be (L, hidden)");
     if (embeds.dtype == I.dt) S.main.h = embeds.clone();
@@ -217,6 +245,7 @@ void Model::forward_embeds(State& s, const bt::Tensor& embeds, int L, bt::Tensor
 void Model::encode(State& s, const int32_t* ids, int L, bt::Tensor& hidden) const {
     Impl& I = *impl_;
     State::Impl& S = *s.impl_;
+    if (I.hy) fail("encode: a hybrid model is a decoder");
     if (L <= 0) fail("encode: L must be positive");
     if (I.has_table() && L > I.a.max_positions) fail("encode: longer than the model's positions");
     I.embed_rows(S, ids, L, Impl::Mode::Encode, 0);
@@ -227,6 +256,7 @@ void Model::encode(State& s, const int32_t* ids, int L, bt::Tensor& hidden) cons
 void Model::embed_tokens(const int32_t* ids, int L, bt::Tensor& out) const {
     const Impl& I = *impl_;
     if (L <= 0) fail("embed_tokens: L must be positive");
+    if (I.hy) fail("embed_tokens: a hybrid model's embedding stays on the host");
     const bt::Tensor d = idx_tensor(ids, L, I.dev);
     bt::embedding_lookup_forward(I.embed, static_cast<const int32_t*>(d.data), L, out);
 }
@@ -244,13 +274,13 @@ void Model::allocate_cache(int max_seq_len) {
     if (!impl_->a.causal) fail("allocate_cache: an encoder has no cache");
     if (max_seq_len <= 0) fail("allocate_cache: max_seq_len must be positive");
     if (own_ && own_->capacity() == max_seq_len) {
-        own_->impl_->cache_len = 0;
+        truncate(*own_, 0);
         return;
     }
     own_ = std::make_unique<State>(make_state(max_seq_len));
 }
 
-void Model::reset_cache() { if (own_) own_->impl_->cache_len = 0; }
+void Model::reset_cache() { if (own_) truncate(*own_, 0); }
 void Model::truncate_cache(int len) { truncate(own(), len); }
 void Model::forward_last(const int32_t* ids, int L, bt::Tensor& logits) { forward_last(own(), ids, L, logits); }
 void Model::forward(const int32_t* ids, int L, bt::Tensor& logits, bt::Tensor* hidden) {

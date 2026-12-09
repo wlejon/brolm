@@ -1,0 +1,312 @@
+// brolm::hf's hybrid stack — the forward: per layer an optional PLE
+// injection, then attention (gated full or Gated DeltaNet) and the experts,
+// each between a hyper-connection mix and its injection back into the
+// streams; the final mixer feeds the LM head. A prefill runs chunks of up to
+// 4096 tokens; the one-token step is captured as a graph where the device can.
+
+#include "hf_hybrid.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace brolm::hf {
+
+using namespace impl;
+
+namespace {
+
+constexpr int kChunk = 4096;
+
+void lin(const bt::Tensor& W, const bt::Tensor& X, bt::Tensor& Y, const bt::Tensor* bias = nullptr) {
+    brolm::detail::linear_batched(W, bias, X, Y);
+}
+
+// RMS norm of each hd-wide head of X with one gain.
+void headnorm(const bt::Tensor& X, int heads, int hd, const bt::Tensor& g, float eps, bt::Tensor& Y) {
+    const bt::Tensor xv = bt::Tensor::view(X.device, X.data, X.rows * heads, hd, X.dtype);
+    const int rows = X.rows;
+    bt::rms_norm_forward(xv, g, eps, Y);
+    Y.rows = rows;
+    Y.cols = heads * hd;
+}
+
+bt::Tensor flat_view(const bt::Tensor& t, std::size_t elem_off, int rows, int cols) {
+    return bt::Tensor::view(t.device,
+                            static_cast<char*>(t.data) + elem_off * static_cast<std::size_t>(bt::dtype_size_bytes(t.dtype)),
+                            rows, cols, t.dtype);
+}
+
+// A depthwise causal conv over L rows (L, C) FP32 against its rolling state.
+void conv_rows(const bt::Tensor& X, const bt::Tensor& W, int C, int K, int dil, int L, bt::Tensor& state,
+               bt::Tensor& ncl, bt::Tensor& tmp, bt::Tensor& Y) {
+    if (L == 1) {
+        bt::causal_conv1d_update(X, W, nullptr, 1, C, 1, K, dil, state, Y);
+        return;
+    }
+    bt::sequence_to_nchw(X, 1, C, 1, L, ncl);
+    bt::causal_conv1d_update(ncl, W, nullptr, 1, C, L, K, dil, state, tmp);
+    bt::nchw_to_sequence(tmp, 1, C, 1, L, Y);
+}
+
+void zero(bt::Tensor& t) {
+    const std::vector<uint8_t> z(t.bytes(), 0);
+    t.copy_from_host_raw(z.data(), z.size());
+}
+
+}  // namespace
+
+void Hybrid::ensure_rope(int n) {
+    if (n <= rope_cap) return;
+    n = std::max(n, 2 * rope_cap);
+    const int half = a.hd / 2;
+    std::vector<float> c(static_cast<std::size_t>(n) * half), s(c.size());
+    for (int p = 0; p < n; ++p)
+        for (int i = 0; i < half; ++i) {
+            const double ang = static_cast<double>(p) * inv_freq[static_cast<std::size_t>(i)];
+            c[static_cast<std::size_t>(p) * half + i] = static_cast<float>(std::cos(ang));
+            s[static_cast<std::size_t>(p) * half + i] = static_cast<float>(std::sin(ang));
+        }
+    cos_all = bt::Tensor::from_host_on(dev, c.data(), n, half);
+    sin_all = bt::Tensor::from_host_on(dev, s.data(), n, half);
+    rope_cap = n;
+}
+
+void Hybrid::make_state(HyState& s, int max_seq) const {
+    s = HyState{};
+    s.max_seq = max_seq;
+    const std::size_t n = static_cast<std::size_t>(a.layers);
+    s.K.resize(n);
+    s.V.resize(n);
+    s.conv.resize(n);
+    s.rec.resize(n);
+    const int C = 2 * a.lk_heads * a.lk_dim + a.lv_heads * a.lv_dim;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (layers[i].full) {
+            if (max_seq == 0) continue;
+            s.K[i] = bt::Tensor::zeros_on(dev, max_seq, a.n_kv * a.hd, dt);
+            s.V[i] = bt::Tensor::zeros_on(dev, max_seq, a.n_kv * a.hd, dt);
+        } else {
+            s.conv[i] = bt::Tensor::zeros_on(dev, 1, C * (a.conv_k - 1), bt::Dtype::FP32);
+            s.rec[i] = bt::Tensor::zeros_on(dev, a.lv_heads, a.lv_dim * a.lk_dim, bt::Dtype::FP32);
+        }
+    }
+    for (std::size_t p = 0; p < ple.size(); ++p)
+        s.ple_conv.push_back(
+            bt::Tensor::zeros_on(dev, 1, a.S * a.H * (a.ple_conv_k - 1) * a.ngram, bt::Dtype::FP32));
+    s.ctx.assign(static_cast<std::size_t>(std::max(0, a.ngram - 1)), a.eos);
+    s.stage_f = bt::Tensor::zeros_on(dev, 1, a.H + static_cast<int>(ple.size()) * a.ple_dim, bt::Dtype::FP32);
+    s.stage_i = bt::Tensor::zeros_on(dev, 2, 1, bt::Dtype::INT32);
+    s.cos_t = bt::Tensor::zeros_on(dev, 1, a.hd / 2, bt::Dtype::FP32);
+    s.sin_t = bt::Tensor::zeros_on(dev, 1, a.hd / 2, bt::Dtype::FP32);
+}
+
+void Hybrid::reset(HyState& s) const {
+    for (auto* v : {&s.conv, &s.rec, &s.ple_conv})
+        for (bt::Tensor& t : *v)
+            if (t.size()) zero(t);
+    s.ctx.assign(s.ctx.size(), a.eos);
+    s.len = 0;
+}
+
+void Hybrid::hyper_in(HyState& s, const HyLayer::Hc& hc, bool inject) {
+    bt::hyper_norm(s.h, hc.gamma, a.H, a.eps, dt, s.hn);
+    lin(hc.down, s.hn, s.d);
+    bt::silu_forward(s.d, s.d);
+    lin(hc.up, s.d, s.u);
+    bt::hyper_mix(s.u, s.hn, a.S, s.x);
+    if (inject) lin(hc.inject, s.hn, s.inj);
+}
+
+void Hybrid::attention(HyState& s, const HyLayer& lw, std::size_t li, int L, Mode mode) {
+    lin(lw.q, s.x, s.q);
+    headnorm(s.q, a.n_q, a.hd, lw.q_norm, a.eps, s.qn);
+    bt::rope_apply(s.qn, s.cos_cur, s.sin_cur, a.hd, a.n_q, s.qn);
+    lin(lw.k, s.x, s.k);
+    headnorm(s.k, a.n_kv, a.hd, lw.k_norm, a.eps, s.kn);
+    bt::rope_apply(s.kn, s.cos_cur, s.sin_cur, a.hd, a.n_kv, s.kn);
+    lin(lw.v, s.x, s.v);
+    if (mode == Mode::Prefill) {
+        bt::kv_cache_append(s.kn, s.v, s.len, s.K[li], s.V[li]);
+        bt::flash_attention_decode(s.qn, s.K[li], s.V[li], s.len + L, a.n_q, a.n_kv, s.attn);
+    } else {
+        const bt::Tensor row = flat_view(s.stage_i, 0, 1, 1);
+        bt::scatter_rows(s.kn, row, s.K[li]);
+        bt::scatter_rows(s.v, row, s.V[li]);
+        bt::flash_attention_decode_len(s.qn, s.K[li], s.V[li], static_cast<const int32_t*>(s.stage_i.data) + 1,
+                                       a.n_q, a.n_kv, s.attn);
+    }
+    lin(lw.gate, s.x, s.g);
+    bt::sigmoid_forward(s.g, s.g);
+    bt::mul_inplace(s.attn, s.g);
+    lin(lw.o, s.attn, s.o);
+}
+
+void Hybrid::linear_attention(HyState& s, const HyLayer& lw, std::size_t li, int L) {
+    const int KD = a.lk_heads * a.lk_dim, VD = a.lv_heads * a.lv_dim, C = 2 * KD + VD;
+    const int KV = a.lv_heads * a.lk_dim, rep = a.lv_heads / a.lk_heads;
+    lin(lw.qkv, s.x, s.lqkv);
+    bt::cast(s.lqkv, s.lqkv32, bt::Dtype::FP32);
+    conv_rows(s.lqkv32, lw.conv, C, a.conv_k, 1, L, s.conv[li], s.lncl, s.pcv, s.lconv);
+    bt::silu_forward(s.lconv, s.lconv);
+    brolm::detail::resize_like(s.lq, L, KD, bt::Dtype::FP32, dev);
+    brolm::detail::resize_like(s.lk, L, KD, bt::Dtype::FP32, dev);
+    brolm::detail::resize_like(s.lv, L, VD, bt::Dtype::FP32, dev);
+    bt::copy_d2d_strided(s.lconv, 0, C, s.lq, 0, KD, KD, L);
+    bt::copy_d2d_strided(s.lconv, KD, C, s.lk, 0, KD, KD, L);
+    bt::copy_d2d_strided(s.lconv, 2 * KD, C, s.lv, 0, VD, VD, L);
+    bt::l2_norm_forward(s.lq, a.lk_dim, a.lk_heads, 1e-6f, s.lq);
+    bt::l2_norm_forward(s.lk, a.lk_dim, a.lk_heads, 1e-6f, s.lk);
+    bt::scale_inplace(s.lq, 1.0f / std::sqrt(static_cast<float>(a.lk_dim)));
+    const bt::Tensor* qr = &s.lq;
+    const bt::Tensor* kr = &s.lk;
+    if (rep > 1) {  // k-head hk serves v-heads hk*rep .. hk*rep+rep-1
+        brolm::detail::resize_like(s.lqe, L, KV, bt::Dtype::FP32, dev);
+        brolm::detail::resize_like(s.lke, L, KV, bt::Dtype::FP32, dev);
+        for (int hk = 0; hk < a.lk_heads; ++hk)
+            for (int r = 0; r < rep; ++r) {
+                const int hv = hk * rep + r;
+                bt::copy_d2d_strided(s.lq, hk * a.lk_dim, KD, s.lqe, hv * a.lk_dim, KV, a.lk_dim, L);
+                bt::copy_d2d_strided(s.lk, hk * a.lk_dim, KD, s.lke, hv * a.lk_dim, KV, a.lk_dim, L);
+            }
+        qr = &s.lqe;
+        kr = &s.lke;
+    }
+    lin(lw.a, s.x, s.la, &lw.dt_bias);  // a_raw = a + dt_bias
+    bt::cast(s.la, s.la32, bt::Dtype::FP32);
+    lin(lw.b, s.x, s.lb);
+    bt::cast(s.lb, s.lb32, bt::Dtype::FP32);
+    const bt::Tensor logA = bt::Tensor::view(dev, lw.A_log.data, a.lv_heads, 1, bt::Dtype::FP32);
+    if (L == 1)
+        bt::gated_delta_rule_step(*qr, *kr, s.lv, s.la32, s.lb32, logA, a.lv_heads, a.lk_dim, a.lv_dim, s.rec[li], s.lO);
+    else
+        bt::gated_delta_rule_chunked(*qr, *kr, s.lv, s.la32, s.lb32, logA, a.lv_heads, a.lk_dim, a.lv_dim, s.rec[li],
+                                     s.lO);
+    const bt::Tensor ov = bt::Tensor::view(dev, s.lO.data, L * a.lv_heads, a.lv_dim, bt::Dtype::FP32);
+    bt::rms_norm_forward(ov, lw.norm, a.eps, s.lOn);
+    s.lOn.rows = L;
+    s.lOn.cols = VD;
+    lin(lw.z, s.x, s.lz);
+    bt::cast(s.lz, s.lz32, bt::Dtype::FP32);
+    if (a.norm_gate_sigmoid) bt::sigmoid_forward(s.lz32, s.lz32);
+    else bt::silu_forward(s.lz32, s.lz32);
+    bt::mul_inplace(s.lOn, s.lz32);
+    bt::cast(s.lOn, s.lo16, dt);
+    lin(lw.out, s.lo16, s.o);
+}
+
+void Hybrid::experts(HyState& s, const HyLayer& lw, int L) {
+    (void)L;
+    lin(lw.router, s.x, s.rl);
+    bt::cast(s.rl, s.rl32, bt::Dtype::FP32);
+    bt::moe_route(s.rl32, a.E, a.topk, a.norm_topk, s.idx, s.wt);
+    bt::moe_linear(lw.gate_up, a.E + 1, s.idx, s.x, true, s.y1);
+    bt::moe_linear(lw.down, a.E + 1, s.idx, s.y1, false, s.y2);
+    bt::moe_combine(s.y2, s.wt, s.o);
+}
+
+void Hybrid::ple_layer(HyState& s, const HyPle& p, std::size_t pi, int L, const bt::Tensor& rows) {
+    const int SH = a.S * a.H;
+    bt::cast(rows, s.pe, dt);
+    lin(p.key, s.pe, s.pk);
+    bt::hyper_norm(s.pk, p.norm_key, a.H, a.eps, dt, s.pkn);
+    lin(p.value, s.pe, s.pv);
+    bt::hyper_norm(s.h, p.norm_query, a.H, a.eps, dt, s.pqn);
+    bt::ple_gate(s.pkn, s.pqn, s.pv, a.S, s.pg);
+    bt::hyper_norm(s.pg, p.norm_conv, a.H, a.eps, bt::Dtype::FP32, s.pgn);
+    conv_rows(s.pgn, p.conv, SH, a.ple_conv_k, a.ngram, L, s.ple_conv[pi], s.pncl, s.pcv, s.pseq);
+    bt::silu_forward(s.pseq, s.pseq);
+    bt::cast(s.pg, s.pg32, bt::Dtype::FP32);
+    bt::add_inplace(s.h, s.pg32);
+    bt::add_inplace(s.h, s.pseq);
+}
+
+void Hybrid::run(HyState& s, const bt::Tensor& in, int L, Mode mode) {
+    const int H = a.H, SH = a.S * a.H, P = a.ple_dim;
+    brolm::detail::resize_like(s.h, L, SH, bt::Dtype::FP32, dev);
+    for (int st = 0; st < a.S; ++st) bt::copy_d2d_strided(in, 0, H, s.h, st * H, SH, H, L);
+    for (std::size_t li = 0; li < layers.size(); ++li) {
+        const HyLayer& lw = layers[li];
+        if (lw.ple >= 0) {
+            const std::size_t pi = static_cast<std::size_t>(lw.ple);
+            ple_layer(s, ple[pi], pi, L, flat_view(in, static_cast<std::size_t>(L) * (H + pi * P), L, P));
+        }
+        hyper_in(s, lw.ahc, true);
+        if (lw.full) attention(s, lw, li, L, mode);
+        else linear_attention(s, lw, li, L);
+        bt::hyper_inject(s.h, s.o, s.inj, a.S);
+        hyper_in(s, lw.mhc, true);
+        experts(s, lw, L);
+        bt::hyper_inject(s.h, s.o, s.inj, a.S);
+    }
+    hyper_in(s, mixer, false);
+}
+
+void Hybrid::forward(HyState& s, const int32_t* ids, int L, bool last_only, bt::Tensor& logits,
+                     bt::Tensor* hidden) {
+    if (L <= 0) fail("forward: L must be positive");
+    if (s.len + L > s.max_seq) fail("forward: the cache is full (allocate_cache / make_state larger)");
+    if (L == 1 && !hidden && bt::graph_capture_available(dev)) {
+        step(s, ids, logits);
+        return;
+    }
+    bt::Tensor all_logits, all_hidden;
+    for (int c0 = 0; c0 < L; c0 += kChunk) {
+        const int n = std::min(kChunk, L - c0);
+        const bool last_chunk = c0 + n == L;
+        std::vector<float> rows;
+        host_rows(s, ids + c0, n, rows);
+        s.emb = bt::Tensor::from_host_on(dev, rows.data(), 1, static_cast<int>(rows.size()));
+        ensure_rope(s.len + n);
+        s.cos_cur = impl::row_view(cos_all, s.len, n);
+        s.sin_cur = impl::row_view(sin_all, s.len, n);
+        run(s, s.emb, n, Mode::Prefill);
+        s.len += n;
+        if (hidden) {
+            if (c0 == 0) all_hidden = bt::Tensor::empty_on(dev, L, a.H, dt);
+            bt::copy_d2d(s.x, 0, all_hidden, c0 * a.H, n * a.H);
+        }
+        if (last_only) {
+            if (last_chunk) lin(lm_head, impl::row_view(s.x, n - 1, 1), logits);
+        } else {
+            bt::Tensor part;
+            lin(lm_head, s.x, part);
+            if (c0 == 0) all_logits = bt::Tensor::empty_on(dev, L, a.vocab, part.dtype);
+            bt::copy_d2d(part, 0, all_logits, c0 * a.vocab, n * a.vocab);
+        }
+    }
+    if (!last_only) logits = std::move(all_logits);
+    if (hidden) *hidden = std::move(all_hidden);
+}
+
+void Hybrid::step(HyState& s, const int32_t* tok, bt::Tensor& logits) {
+    const int pos = s.len, half = a.hd / 2;
+    std::vector<float> rows;
+    host_rows(s, tok, 1, rows);
+    s.stage_f.copy_from_host_raw(rows.data(), rows.size() * sizeof(float));
+    const int32_t si[2] = {pos, pos + 1};
+    s.stage_i.copy_from_host_raw(si, sizeof(si));
+    ensure_rope(pos + 1);
+    bt::copy_d2d(cos_all, pos * half, s.cos_t, 0, half);
+    bt::copy_d2d(sin_all, pos * half, s.sin_t, 0, half);
+    s.cos_cur = s.cos_t;
+    s.sin_cur = s.sin_t;
+    auto body = [&] {
+        run(s, s.stage_f, 1, Mode::Step);
+        lin(lm_head, s.x, s.logits);
+    };
+    if (!s.captured) {
+        body();  // sizes every buffer, and is this token's step
+        bt::sync_all();
+        bt::CudaGraphCapture cap(dev);
+        body();
+        s.graph = cap.finish();
+        s.captured = true;
+    } else {
+        s.graph.launch();
+    }
+    brolm::detail::resize_like(logits, 1, a.vocab, s.logits.dtype, dev);
+    bt::copy_d2d(s.logits, 0, logits, 0, a.vocab);
+    s.len += 1;
+}
+
+}  // namespace brolm::hf

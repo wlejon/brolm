@@ -153,6 +153,9 @@ target_sources(brolm PRIVATE
     src/hf_build.cpp
     src/hf_checkpoint.cpp
     src/hf_forward.cpp
+    src/hf_hybrid_build.cpp
+    src/hf_hybrid_forward.cpp
+    src/hf_hybrid_ple.cpp
     src/qwen.cpp
     src/qwen_generate.cpp
     src/clip_image.cpp

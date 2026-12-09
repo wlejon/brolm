@@ -225,6 +225,10 @@ private:
 
 }  // namespace impl
 
+// The hybrid stack (hf_hybrid.h) and its per-sequence state.
+struct Hybrid;
+struct HyState;
+
 // ─── a sequence's state ────────────────────────────────────────────────────
 
 // The buffers a forward computes in. A captured step owns its own (its graph
@@ -258,6 +262,7 @@ struct State::Impl {
     std::vector<std::unique_ptr<GraphStep>> graphs;  // the captured step of n rows, at [n - 1]
     GraphStep* graph = nullptr;                       // the one a step runs
     Scratch main;                                     // the prefill / encode buffers
+    std::shared_ptr<HyState> hy;                      // a hybrid model's state instead
 };
 
 // ─── the model ─────────────────────────────────────────────────────────────
@@ -274,6 +279,7 @@ struct Model::Impl {
     bt::Tensor embed, pos_embed, type_row, lm_head, logits_bias;
     Norm embed_norm, final_norm;
     std::vector<impl::LayerW> layers;
+    std::shared_ptr<Hybrid> hy;  // a hybrid stack runs instead of `layers`
     float q_scale = 1.0f;  // a query scale left to run time (its weights are quantized)
 
     // rope tables over positions [0, rope_cap): (cap, head_dim / 2) FP32.
