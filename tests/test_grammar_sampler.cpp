@@ -301,6 +301,43 @@ void test_empty_text_masked() {
     check_empty_masked(brolm::Grammar::json_integer(), "json_integer");
 }
 
+// A grammar with rule calls has no DFA, so its mask comes from one walk of the
+// vocabulary's trie: it must allow exactly the tokens can_accept allows, at
+// every state, including tokens that are prefixes of one another.
+void test_trie_mask_matches_can_accept() {
+    std::printf("Running test_trie_mask_matches_can_accept...\n");
+    auto g = brolm::Grammar::bnf(
+        "root ::= expr\n"
+        "expr ::= chain (\" ? \" expr \" : \" expr)?\n"
+        "chain ::= unary (\" \" op \" \" unary)*\n"
+        "unary ::= \"-\" atom | \"~\" atom | atom\n"
+        "atom ::= \"(\" expr \")\" | \"x\" | \"y\" | num\n"
+        "num ::= \"0\" | [1-9] [0-9]? [0-9]?\n"
+        "op ::= \"+\" | \"-\" | \"&\" | \">>\" | \"<\" | \"<=\" | \"==\"\n");
+    std::vector<std::string> vocab = {"", "x", "y", "(", ")", "(x", "x)", " ", " +", " + ", " +x", "+",
+                                      " <", " <=", " <= ", " ==", " >>", ">>", " ?", " ? ", " :", " : ",
+                                      "1", "12", "123", "1234", "0", "01", "-", "-x", "~", "~(", "z",
+                                      "hello", " x", "x x", "))", "((", " - ", " -", "9", "99"};
+    const int vocab_size = static_cast<int>(vocab.size());
+    const char* prefixes[] = {"", "x", "x ", "x <", "x <=", "(x + 1", "(x + 1)", "-(y", "x ? 1", "x ? 1 : "};
+    for (const char* pre : prefixes) {
+        brolm::Grammar s = g.clone();
+        s.reset();
+        CHECK(s.accept(pre));
+        std::vector<float> logits(static_cast<size_t>(vocab_size), 1.0f);
+        s.mask_logits(logits.data(), vocab_size, vocab, -1);
+        for (int i = 0; i < vocab_size; ++i) {
+            const bool want = !vocab[static_cast<size_t>(i)].empty() && s.can_accept(vocab[static_cast<size_t>(i)]);
+            if (std::isinf(logits[static_cast<size_t>(i)]) == want) {
+                std::fprintf(stderr, "  after '%s': token '%s' mask %s, can_accept %d\n", pre,
+                             vocab[static_cast<size_t>(i)].c_str(),
+                             std::isinf(logits[static_cast<size_t>(i)]) ? "off" : "on", want ? 1 : 0);
+            }
+            CHECK(std::isinf(logits[static_cast<size_t>(i)]) != want);
+        }
+    }
+}
+
 // ─── 5. Min-P Sampling Tests ─────────────────────────────────────────────────
 
 void test_min_p_sampling() {
@@ -559,6 +596,7 @@ int main() {
         test_grammar_json();
         test_logit_masking();
         test_empty_text_masked();
+        test_trie_mask_matches_can_accept();
         test_min_p_sampling();
         test_penalties();
         test_dry_penalty();

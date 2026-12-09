@@ -5,6 +5,7 @@
 #include "grammar/grammar_types.h"
 #include "grammar/regex_compiler.h"
 #include "grammar/bnf_compiler.h"
+#include "grammar/token_trie.h"
 
 #include <algorithm>
 #include <array>
@@ -163,6 +164,11 @@ public:
 
         const float neg_inf = -std::numeric_limits<float>::infinity();
         const int n = std::min(vocab_size, static_cast<int>(vocab_tokens.size()));
+        // A token with no text (a special without a literal form, or an id
+        // past the tokenizer's vocabulary) would pass any state and never
+        // advance the grammar: the trie holds none, so it is never allowed.
+        std::vector<uint8_t> allowed(vocab_tokens.size(), 0);
+        TokenTrie::for_vocab(vocab_tokens)->mark_allowed(graph_, active_threads_, allowed);
         for (int i = 0; i < n; ++i) {
             if (i == eos_id) {
                 if (!is_accepted()) {
@@ -170,13 +176,7 @@ public:
                 }
                 continue;
             }
-            // A token with no text (a special without a literal form, or an
-            // id past the tokenizer's vocabulary) would pass any state and
-            // never advance the grammar: never allowed.
-            const std::string& tok = vocab_tokens[i];
-            if (tok.empty() || !can_accept(tok)) {
-                logits[i] = neg_inf;
-            }
+            if (!allowed[static_cast<size_t>(i)]) logits[i] = neg_inf;
         }
         for (int i = n; i < vocab_size; ++i) {
             if (i != eos_id || !is_accepted()) {
@@ -477,6 +477,13 @@ void Grammar::mask_logits(float* logits, int vocab_size,
                           const std::function<std::string_view(int)>& token_to_text,
                           int eos_id) const {
     if (!logits || vocab_size <= 0) return;
+    if (impl_ && !impl_->jit_grammar_) {
+        // No DFA: one walk of the vocabulary's trie beats a grammar run per token.
+        std::vector<std::string> vocab_tokens(static_cast<size_t>(vocab_size));
+        for (int i = 0; i < vocab_size; ++i) vocab_tokens[static_cast<size_t>(i)] = std::string(token_to_text(i));
+        impl_->mask_logits(logits, vocab_size, vocab_tokens, eos_id);
+        return;
+    }
     const float neg_inf = -std::numeric_limits<float>::infinity();
 
     for (int i = 0; i < vocab_size; ++i) {
