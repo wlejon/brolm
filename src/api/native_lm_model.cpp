@@ -522,6 +522,22 @@ static void buildGemma2(const std::string& dir, brotensor::Device dev, BuiltLM<b
     out.model = std::move(mw);
 }
 
+// A checkpoint directory through brolm::hf, with its byte-level BPE
+// tokenizer.json (beside the weights or in tokenizer-compat/).
+static void buildHf(const std::string& dir, const std::string& tokPath, brotensor::Device dev,
+                    BuiltLM<brolm::qwen::Tokenizer>& out) {
+    auto mw = std::make_unique<HostLMModel>();
+    mw->device = dev;
+    {
+        brotensor::DeviceScope scope(dev);
+        mw->model = std::make_unique<HfDecoder>(brolm::hf::Model::load(dir));
+    }
+    mw->weights_loaded = true;
+    out.tok = std::make_shared<brolm::qwen::Tokenizer>(brolm::qwen::Tokenizer::from_tokenizer_json(tokPath));
+    pairTokenizer(*mw, out.tok);
+    out.model = std::move(mw);
+}
+
 // { model, tokenizer } for a built pair.
 template <class Tok, class MakeTok>
 static Value wrapPair(BuiltLM<Tok>& b, MakeTok makeTok) {
@@ -624,6 +640,39 @@ Value js_loadGemma2(Value, std::span<const Value> a) {
     return runLoad<B>(a, 1, "loadGemma2",
         [dir, dev](B& b) { buildGemma2(dir, dev, b); },
         [](B& b) { return wrapPair(b, [](auto& t) { return makeGemmaTokenizerValue(t); }); });
+}
+
+Value js_loadHf(Value, std::span<const Value> a) {
+    namespace fs = std::filesystem;
+    if (a.empty() || !ev::isString(a[0]))
+        return ev::throwTypeError("loadHf(modelDir, opts?): dir string required");
+    const std::string dir = resolvePath(ev::toUtf8(a[0]));
+    std::string tokPath;
+    brotensor::init();
+    brotensor::Device dev = autoDevice();
+    if (a.size() >= 2 && ev::isObject(a[1])) {
+        propString(a[1], "tokenizerPath", tokPath);
+        std::string err;
+        if (!parseDeviceOpt(a[1], dev, err))
+            return ev::throwTypeError(err);
+    }
+    if (tokPath.empty()) {
+        for (const fs::path p : {fs::path(dir) / "tokenizer.json", fs::path(dir) / "tokenizer-compat" / "tokenizer.json"})
+            if (fs::exists(p)) {
+                tokPath = p.string();
+                break;
+            }
+        if (tokPath.empty())
+            return ev::throwTypeError("loadHf: no tokenizer.json in " + dir + " (pass opts.tokenizerPath)");
+    } else {
+        tokPath = resolvePath(tokPath);
+    }
+    if (PathRefusal r = checkReadAccess({dir, tokPath})) return throwRefusal(r);
+
+    using B = BuiltLM<brolm::qwen::Tokenizer>;
+    return runLoad<B>(a, 1, "loadHf",
+        [dir, tokPath, dev](B& b) { buildHf(dir, tokPath, dev, b); },
+        [](B& b) { return wrapPair(b, [](auto& t) { return makeQwenTokenizerValue(t); }); });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

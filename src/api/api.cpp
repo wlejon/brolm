@@ -114,6 +114,7 @@ void installLM() {
     lmObj.def("loadQwen", 1, js_loadQwen);
     lmObj.def("loadMistral", 1, js_loadMistral);
     lmObj.def("loadGemma2", 1, js_loadGemma2);
+    lmObj.def("loadHf", 1, js_loadHf);
     lmObj.def("loadModel", 1, js_loadQwen);
     lmObj.def("loadQwen35", 1, js_loadQwen35);
     lmObj.def("loadQwen3VL", 1, js_loadQwen3VL);

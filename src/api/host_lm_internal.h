@@ -20,6 +20,7 @@
 #include <brolm/gemma_tokenizer.h>
 #include <brolm/gemma2.h>
 #include <brolm/gemma2_config.h>
+#include <brolm/hf.h>
 #include <brolm/llama3_tokenizer.h>
 #include <brolm/qwen35_vl.h>
 #include <brolm/qwen3vl_vl.h>
@@ -194,6 +195,24 @@ struct GemmaDecoder final : LMDecoder {
     void forwardLast(const int32_t* ids, int L, brotensor::Tensor& out) override {
         m.forward_last(ids, L, out);
     }
+};
+
+// Any checkpoint brolm::hf reads (a directory of config.json + safetensors).
+struct HfDecoder final : LMDecoder {
+    std::unique_ptr<brolm::hf::Model> m;
+    std::string fam;
+    explicit HfDecoder(std::unique_ptr<brolm::hf::Model> model)
+        : m(std::move(model)), fam("hf:" + m->arch().model_type) {}
+    const char* family()    const override { return fam.c_str(); }
+    int  vocabSize()  const override { return m->config().vocab_size; }
+    int  hiddenSize() const override { return m->arch().hidden; }
+    int  numLayers()  const override { return m->arch().layers; }
+    int  maxSeqLen()  const override { return m->arch().max_positions; }
+    int  cacheLen()   const override { return m->cache_len(); }
+    void allocateCache(int n) override { m->allocate_cache(n); }
+    void resetCache() override { m->reset_cache(); }
+    void forward(const int32_t* ids, int L, brotensor::Tensor& out) override { m->forward(ids, L, out); }
+    void forwardLast(const int32_t* ids, int L, brotensor::Tensor& out) override { m->forward_last(ids, L, out); }
 };
 
 struct HostLMModel {
@@ -792,6 +811,7 @@ Value js_solveWithProver(Value, std::span<const Value>);
 Value js_loadQwen(Value, std::span<const Value>);
 Value js_loadMistral(Value, std::span<const Value>);
 Value js_loadGemma2(Value, std::span<const Value>);
+Value js_loadHf(Value, std::span<const Value>);
 Value js_loadQwen35(Value, std::span<const Value>);
 Value js_loadQwen3VL(Value, std::span<const Value>);
 Value js_loadNllb(Value, std::span<const Value>);
