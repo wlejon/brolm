@@ -137,7 +137,8 @@ int main() {
                 std::printf("    [skip] %s: no checkpoint at %s\n", name.c_str(), dir.string().c_str());
                 continue;
             }
-            test_model(name, dir, rec, prompt_len);
+            const bt::json::Value* own = rec.find("prompt_len");  // a record's own prompt, else the file's
+            test_model(name, dir, rec, own ? static_cast<int>(own->as_number()) : prompt_len);
             ++ran;
         }
         if (g_failed) {

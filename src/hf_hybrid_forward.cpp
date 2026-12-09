@@ -2,7 +2,7 @@
 // injection, then attention (gated full or Gated DeltaNet) and the experts,
 // each between a hyper-connection mix and its injection back into the
 // streams; the final mixer feeds the LM head. A prefill runs chunks of up to
-// 4096 tokens; the one-token step is captured as a graph where the device can.
+// 1024 tokens; the one-token step is captured as a graph where the device can.
 
 #include "hf_hybrid.h"
 
@@ -15,7 +15,9 @@ using namespace impl;
 
 namespace {
 
-constexpr int kChunk = 4096;
+// a prefill's rows per forward: bounds the scratch (Qwen4 35B-A3B's experts
+// leave ~2 GB of a 24 GB card), while each chunk's GEMMs stay large
+constexpr int kChunk = 1024;
 
 using hy::flat_view;
 using hy::headnorm;
