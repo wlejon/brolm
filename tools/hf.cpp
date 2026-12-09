@@ -19,6 +19,7 @@
 #include "brotensor/runtime.h"
 #include "brotensor/tensor.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -132,7 +133,8 @@ int run(int argc, char** argv) {
 
     if (cmd == "bench") {
         std::vector<int32_t> ids(static_cast<std::size_t>(prompt));
-        for (int i = 0; i < prompt; ++i) ids[static_cast<std::size_t>(i)] = 1000 + (i * 7919) % 20000;
+        for (int i = 0; i < prompt; ++i)
+            ids[static_cast<std::size_t>(i)] = (1000 + (i * 7919) % 20000) % std::max(1, a.vocab_size);
         if (!a.causal) {
             bt::Tensor hidden;
             double best = 1e30;
