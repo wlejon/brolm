@@ -149,6 +149,10 @@ target_sources(brolm PRIVATE
     src/t5.cpp
     src/llm2vec.cpp
     src/hf.cpp
+    src/hf_arch.cpp
+    src/hf_build.cpp
+    src/hf_checkpoint.cpp
+    src/hf_forward.cpp
     src/qwen.cpp
     src/qwen_generate.cpp
     src/clip_image.cpp
