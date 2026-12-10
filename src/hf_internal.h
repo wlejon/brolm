@@ -283,6 +283,7 @@ struct Model::Impl {
     std::shared_ptr<Hybrid> hy;  // a hybrid stack runs instead of `layers`
     std::shared_ptr<DraftModel> draft;
     int draft_k = 4;
+    bool capture_hyper_streams = false;
     SpecStats last_spec_stats;
     float q_scale = 1.0f;  // a query scale left to run time (its weights are quantized)
 

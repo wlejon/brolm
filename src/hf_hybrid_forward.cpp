@@ -394,7 +394,7 @@ void Hybrid::ple_layer(HyState& s, const HyPle& p, std::size_t pi, int L, const 
     bt::add_inplace(s.h, s.pseq);
 }
 
-void Hybrid::run(HyState& s, const bt::Tensor& in, int L, Mode mode, bool record_spec) {
+void Hybrid::run(HyState& s, const bt::Tensor& in, int L, Mode mode, bool record_spec, bool capture_streams) {
     const int H = a.H, SH = a.S * a.H, P = a.ple_dim;
     brolm::detail::resize_like(s.h, L, SH, bt::Dtype::FP32, dev);
     for (int st = 0; st < a.S; ++st) bt::copy_d2d_strided(in, 0, H, s.h, st * H, SH, H, L);
@@ -413,15 +413,19 @@ void Hybrid::run(HyState& s, const bt::Tensor& in, int L, Mode mode, bool record
         experts(s, lw, L);
         bt::hyper_inject(s.h, s.o, s.inj, a.S);
     }
+    if (capture_streams) {
+        brolm::detail::resize_like(s.h_pre_mixer, L, SH, bt::Dtype::FP32, dev);
+        bt::copy_d2d(s.h, 0, s.h_pre_mixer, 0, L * SH);
+    }
     hyper_in(s, mixer, false);
 }
 
 void Hybrid::forward(HyState& s, const int32_t* ids, int L, bool last_only, bt::Tensor& logits,
-                     bt::Tensor* hidden) {
+                     bt::Tensor* hidden, bool capture_streams) {
     if (L <= 0) fail("forward: L must be positive");
     if (s.len + L > s.max_seq) fail("forward: the cache is full (allocate_cache / make_state larger)");
     if (L == 1 && last_only && bt::graph_capture_available(dev)) {
-        step(s, ids, logits, hidden);
+        step(s, ids, logits, hidden, capture_streams);
         return;
     }
     const bool record_spec = !last_only && L <= kSpecMaxL;
@@ -459,11 +463,17 @@ void Hybrid::forward(HyState& s, const int32_t* ids, int L, bool last_only, bt::
         indexer_tables(s, n, Mode::Prefill);
         s.captured = false;  // the step graph holds this scratch's old buffers
         s.graph = bt::CudaGraph{};
-        run(s, s.emb, n, Mode::Prefill, record_spec);
+        run(s, s.emb, n, Mode::Prefill, record_spec, hidden != nullptr && capture_streams);
         s.len += n;
         if (hidden) {
-            if (c0 == 0) all_hidden = bt::Tensor::empty_on(dev, L, a.H, dt);
-            bt::copy_d2d(s.x, 0, all_hidden, c0 * a.H, n * a.H);
+            if (capture_streams) {
+                const int SH = a.S * a.H;
+                if (c0 == 0) all_hidden = bt::Tensor::empty_on(dev, L, SH, bt::Dtype::FP32);
+                bt::copy_d2d(s.h_pre_mixer, 0, all_hidden, c0 * SH, n * SH);
+            } else {
+                if (c0 == 0) all_hidden = bt::Tensor::empty_on(dev, L, a.H, dt);
+                bt::copy_d2d(s.x, 0, all_hidden, c0 * a.H, n * a.H);
+            }
         }
         if (last_only) {
             if (last_chunk) lin(lm_head, impl::row_view(s.x, n - 1, 1), logits);
@@ -478,7 +488,8 @@ void Hybrid::forward(HyState& s, const int32_t* ids, int L, bool last_only, bt::
     if (hidden) *hidden = std::move(all_hidden);
 }
 
-void Hybrid::step(HyState& s, const int32_t* tok, bt::Tensor& logits, bt::Tensor* hidden) {
+void Hybrid::step(HyState& s, const int32_t* tok, bt::Tensor& logits, bt::Tensor* hidden,
+                  bool capture_streams) {
     s.spec_base_len = -1;
     s.spec_len = -1;
     const int pos = s.len, half = a.hd / 2;
@@ -500,7 +511,7 @@ void Hybrid::step(HyState& s, const int32_t* tok, bt::Tensor& logits, bt::Tensor
     if (s.captured && s.graph_sparse != s.sparse) s.captured = false;
     s.graph_sparse = s.sparse;
     auto body = [&] {
-        run(s, s.stage_f, 1, Mode::Step);
+        run(s, s.stage_f, 1, Mode::Step, false, false);
         lin(lm_head, s.x, s.logits);
     };
     if (!s.captured) {
@@ -516,8 +527,14 @@ void Hybrid::step(HyState& s, const int32_t* tok, bt::Tensor& logits, bt::Tensor
     brolm::detail::resize_like(logits, 1, a.vocab, s.logits.dtype, dev);
     bt::copy_d2d(s.logits, 0, logits, 0, a.vocab);
     if (hidden) {
-        brolm::detail::resize_like(*hidden, 1, a.H, s.x.dtype, dev);
-        bt::copy_d2d(s.x, 0, *hidden, 0, a.H);
+        if (capture_streams) {
+            const int SH = a.S * a.H;
+            brolm::detail::resize_like(*hidden, 1, SH, bt::Dtype::FP32, dev);
+            bt::copy_d2d(s.h, 0, *hidden, 0, SH);
+        } else {
+            brolm::detail::resize_like(*hidden, 1, a.H, s.x.dtype, dev);
+            bt::copy_d2d(s.x, 0, *hidden, 0, a.H);
+        }
     }
     s.len += 1;
 }

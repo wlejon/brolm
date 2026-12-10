@@ -115,7 +115,7 @@ struct HyState {
     std::vector<int32_t> ctx;              // the last ngram - 1 tokens (eos-padded)
 
     // scratch
-    bt::Tensor h, hn, d, u, x, inj, qgkvi, q, g, k, v, attn, o, qn, kn;
+    bt::Tensor h, h_pre_mixer, hn, d, u, x, inj, qgkvi, q, g, k, v, attn, o, qn, kn;
     bt::Tensor lqkvz, lqkv, lqkv32, lncl, lconv, lv, lqke, lab, lab32, la32, lb32, lO, lOn, lz, lz32, lo16;
     bt::Tensor lqki;  // the conv rows each (row, v-head)'s q then k come from, for lrep_rows rows
     int lrep_rows = -1;
@@ -173,7 +173,7 @@ struct Hybrid {
     void make_state(HyState& s, int max_seq) const;
     // Appends L tokens; `logits` := (1, vocab) for the last one, or (L, vocab).
     void forward(HyState& s, const int32_t* ids, int L, bool last_only, bt::Tensor& logits,
-                 bt::Tensor* hidden);
+                 bt::Tensor* hidden, bool capture_streams = false);
     void reset(HyState& s) const;
     void truncate(HyState& s, int len) const;
     void copy_embeds_f32(const int32_t* ids, int L, float* out) const;
@@ -188,7 +188,8 @@ private:
     void host_rows(HyState& s, const int32_t* ids, int L, std::vector<float>& out) const;
     void ngram_rows(const HyNgram& ng, const std::vector<int32_t>& hist, int L, float* out) const;
     // `in` holds [embedding rows (L, H) | each PLE layer's rows (L, ple_dim)] FP32.
-    void run(HyState& s, const bt::Tensor& in, int L, Mode mode, bool record_spec = false);
+    void run(HyState& s, const bt::Tensor& in, int L, Mode mode, bool record_spec = false,
+             bool capture_streams = false);
     void hyper_in(HyState& s, const HyLayer::Hc& hc, bool inject);
     void attention(HyState& s, const HyLayer& lw, std::size_t li, int L, Mode mode);
     // The QSA indexer of a full layer: appends the rows' keys, compresses the
@@ -201,7 +202,8 @@ private:
     void experts(HyState& s, const HyLayer& lw, int L);
     void ple_layer(HyState& s, const HyPle& p, std::size_t pi, int L, const bt::Tensor& rows,
                    bool record_spec = false);
-    void step(HyState& s, const int32_t* tok, bt::Tensor& logits, bt::Tensor* hidden);
+    void step(HyState& s, const int32_t* tok, bt::Tensor& logits, bt::Tensor* hidden,
+              bool capture_streams = false);
 };
 
 }  // namespace brolm::hf

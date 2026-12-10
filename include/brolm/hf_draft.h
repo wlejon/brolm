@@ -26,6 +26,7 @@
 namespace brolm::hf {
 
 struct DraftConfig {
+    std::string model_type = "brolm_eagle_ple_draft";
     int teacher_hidden = 2048;
     int hidden = 512;
     int intermediate = 1536;
@@ -39,9 +40,22 @@ struct DraftConfig {
     float rope_theta = 10000.0f;
     float rms_norm_eps = 1e-6f;
 
+    // Qwen4-MTP compressed drafter fields (model_type == "brolm_qwen4_mtp_draft")
+    int num_streams = 1;
+    int hc_lowrank = 256;
+    int n_q = 16;
+    int n_kv = 2;
+    int rotary_dim = 64;
+    int shared_inter = 512;
+    int distilled_inter = 2048;
+    int step2_rank = 256;
+
     static DraftConfig from_json(const std::string& json_text);
     std::string to_json() const;
 };
+
+struct MtpDraftWeights;
+struct MtpDraftState;
 
 struct SpecStats {
     int64_t drafted = 0;
@@ -96,6 +110,9 @@ struct DraftState {
     // Reusable host staging buffer (zero allocs per step)
     std::vector<float> host_f32;
     std::vector<uint16_t> host_f16;
+
+    // Optional Qwen4-MTP backend state
+    std::shared_ptr<MtpDraftState> mtp;
 };
 
 class DraftModel {
@@ -103,6 +120,7 @@ public:
     static std::unique_ptr<DraftModel> load(const std::string& dir, const Model& teacher);
 
     const DraftConfig& config() const { return cfg_; }
+    bool uses_hyper_streams() const { return cfg_.model_type == "brolm_qwen4_mtp_draft"; }
     const std::vector<int32_t>& shortlist_ids() const { return shortlist_ids_; }
     const std::vector<int32_t>& vocab_to_short() const { return vocab_to_short_; }
 
@@ -150,6 +168,8 @@ private:
     mutable std::vector<float> inv_freq_;
     mutable brotensor::Tensor cos_all_, sin_all_;
     mutable int rope_cap_ = 0;
+
+    std::shared_ptr<MtpDraftWeights> mtp_;
 };
 
 // Lossless speculative generation using `model`'s attached `DraftModel`.

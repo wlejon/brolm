@@ -204,7 +204,7 @@ void Model::forward_last(State& s, const int32_t* ids, int L, bt::Tensor& logits
     Impl& I = *impl_;
     State::Impl& S = *s.impl_;
     if (I.hy) {
-        I.hy->forward(*S.hy, ids, L, true, logits, hidden);
+        I.hy->forward(*S.hy, ids, L, true, logits, hidden, I.capture_hyper_streams);
         S.cache_len = S.hy->len;
         return;
     }
@@ -221,7 +221,7 @@ void Model::forward(State& s, const int32_t* ids, int L, bt::Tensor& logits, bt:
     Impl& I = *impl_;
     State::Impl& S = *s.impl_;
     if (I.hy) {
-        I.hy->forward(*S.hy, ids, L, false, logits, hidden);
+        I.hy->forward(*S.hy, ids, L, false, logits, hidden, I.capture_hyper_streams);
         S.cache_len = S.hy->len;
         return;
     }
@@ -289,6 +289,7 @@ bool Model::copy_token_embeds_f32(const int32_t* host_ids, int L, float* out_f32
 void Model::load_draft(const std::string& dir, int draft_k) {
     impl_->draft = DraftModel::load(dir, *this);
     impl_->draft_k = std::max(0, draft_k);
+    impl_->capture_hyper_streams = impl_->draft->uses_hyper_streams();
 }
 
 bool Model::has_draft() const { return impl_->draft != nullptr; }
@@ -297,6 +298,8 @@ void Model::set_draft_k(int k) { impl_->draft_k = std::max(0, k); }
 const DraftModel* Model::draft_model() const { return impl_->draft.get(); }
 SpecStats Model::last_spec_stats() const { return impl_->last_spec_stats; }
 void Model::set_last_spec_stats(const SpecStats& s) { impl_->last_spec_stats = s; }
+void Model::set_capture_hyper_streams(bool v) { impl_->capture_hyper_streams = v; }
+bool Model::capture_hyper_streams() const { return impl_->capture_hyper_streams; }
 
 void Model::slice_lm_head(const int32_t* host_shortlist_ids, int V_short, bt::Dtype out_dt, bt::Tensor& out) const {
     const Impl& I = *impl_;

@@ -3,6 +3,7 @@
 
 #include "brolm/hf.h"
 #include "brolm/hf_draft.h"
+#include "brolm/hf_draft_train.h"
 #include "brolm/detail/generate.h"
 #include "brolm/grammar.h"
 
@@ -251,6 +252,17 @@ void test_hybrid_truncate_and_helpers() {
         const auto ll = to_f32(log_last), la = to_f32(log_all);
         std::vector<float> la_last(la.end() - 128, la.end());
         CHECK(max_abs_diff(ll, la_last) < 1e-3f);
+
+        // Also test set_capture_hyper_streams(true) returns (L, S * H) = (L, 128) FP32
+        m->set_capture_hyper_streams(true);
+        bt::Tensor l_st1, h_st1, l_st2, h_st2;
+        auto s3 = m->make_state(128);
+        auto s4 = m->make_state(128);
+        m->forward_last(s3, prompt.data(), static_cast<int>(prompt.size()), l_st1, &h_st1);
+        m->forward(s4, prompt.data(), static_cast<int>(prompt.size()), l_st2, &h_st2);
+        CHECK(h_st1.rows == static_cast<int>(prompt.size()) && h_st1.cols == 128 && h_st1.dtype == bt::Dtype::FP32);
+        CHECK(max_abs_diff(to_f32(h_st1), to_f32(h_st2)) < 1e-3f);
+        m->set_capture_hyper_streams(false);
     }
 
     // 2. Test Hybrid::truncate across every keep = 0..4 (covering QSA group boundaries + sparse > budget=8!)
@@ -557,6 +569,128 @@ void test_qwen4_scale_draft_latency() {
     std::printf("PASS test_qwen4_scale_draft_latency\n");
 }
 
+void test_draft_trainer_grad_check() {
+    const bt::Device dev = bt::default_device();
+    brolm::hf::DraftConfig cfg;
+    cfg.teacher_hidden = 32;
+    cfg.hidden = 16;
+    cfg.intermediate = 32;
+    cfg.layers = 2;
+    cfg.heads = 2;
+    cfg.head_dim = 8;
+    cfg.ple_buckets = 32;
+    cfg.shortlist_size = 16;
+    cfg.vocab_size = 32;
+    cfg.eos_token_id = 1;
+
+    std::vector<int32_t> sl(16);
+    for (int i = 0; i < 16; ++i) sl[static_cast<std::size_t>(i)] = i;
+
+    Rng rng;
+    rng.s = 0x55aa123499ULL;
+    auto rand_mat = [&](int r, int c, float sc = 0.3f) {
+        std::vector<float> v(static_cast<std::size_t>(r) * c);
+        for (float& x : v) x = rng.f(sc);
+        return bt::Tensor::from_host_on(dev, v.data(), r, c);
+    };
+
+    const int B = 2, T = 5, N = B * T;
+    bt::Tensor w_head = rand_mat(cfg.shortlist_size, cfg.teacher_hidden, 0.3f);
+    bt::Tensor h_in = rand_mat(N, cfg.teacher_hidden, 0.5f);
+    bt::Tensor h_tgt = rand_mat(N, cfg.teacher_hidden, 0.5f);
+    bt::Tensor e_in = rand_mat(N, cfg.teacher_hidden, 0.5f);
+
+    std::vector<int32_t> b0(N), b1(N);
+    std::vector<uint8_t> mix(N, 0);
+    for (int b = 0; b < B; ++b) {
+        int32_t p2 = cfg.eos_token_id, p1 = 2 + b;
+        for (int t = 0; t < T; ++t) {
+            const int row = b * T + t;
+            const int32_t tok = (3 + row * 5) % cfg.vocab_size;
+            const auto [h0, h1] = brolm::hf::ple_hash_pair(p2, p1, tok, cfg.ple_buckets);
+            b0[static_cast<std::size_t>(row)] = h0;
+            b1[static_cast<std::size_t>(row)] = h1;
+            mix[static_cast<std::size_t>(row)] = (t > 0 && (t % 2 == 1)) ? 1 : 0;
+            p2 = p1;
+            p1 = tok;
+        }
+    }
+
+    brolm::hf::DraftTrainConfig tc;
+    tc.kl_temp = 1.0f;
+    tc.feat_weight = 0.5f;
+    tc.step2_weight = 0.5f;
+    tc.ple_dropout = 0.0f;
+    tc.lr = 5e-3f;
+    tc.lr_ple = 1e-2f;
+    tc.seed = 0x7777ULL;
+    brolm::hf::DraftTrainer trainer(cfg, sl, w_head, dev, tc);
+
+    const auto base_m = trainer.forward_backward(B, T, h_in, h_tgt, e_in, b0.data(), b1.data(), mix.data(), true);
+    CHECK(std::isfinite(base_m.total_loss));
+
+    // Save analytical gradients for all slots
+    std::vector<std::vector<float>> ana_grads;
+    for (const auto& sl_p : trainer.param_slots()) {
+        std::vector<float> g(static_cast<std::size_t>(sl_p.grad->size()));
+        sl_p.grad->copy_to_host_raw(g.data(), g.size() * sizeof(float));
+        ana_grads.push_back(std::move(g));
+    }
+
+    const float eps = 5e-3f;
+    double worst_rel = 0.0;
+    std::string worst_name;
+
+    for (std::size_t si = 0; si < trainer.param_slots().size(); ++si) {
+        auto& slot = trainer.param_slots()[si];
+        const auto& ag = ana_grads[si];
+        std::vector<float> p_orig(static_cast<std::size_t>(slot.param->size()));
+        slot.param->copy_to_host_raw(p_orig.data(), p_orig.size() * sizeof(float));
+
+        // Pick index with largest |analytical grad| so FD numerator is well above FP32 ULP
+        std::size_t best_idx = 0;
+        float best_mag = -1.0f;
+        for (std::size_t k = 0; k < ag.size(); ++k) {
+            if (std::fabs(ag[k]) > best_mag) {
+                best_mag = std::fabs(ag[k]);
+                best_idx = k;
+            }
+        }
+        std::vector<float> p_mod = p_orig;
+        p_mod[best_idx] = p_orig[best_idx] + eps;
+        slot.param->copy_from_host_raw(p_mod.data(), p_mod.size() * sizeof(float));
+        const double lp = trainer.forward_backward(B, T, h_in, h_tgt, e_in, b0.data(), b1.data(), mix.data(), false).total_loss;
+
+        p_mod[best_idx] = p_orig[best_idx] - eps;
+        slot.param->copy_from_host_raw(p_mod.data(), p_mod.size() * sizeof(float));
+        const double lm = trainer.forward_backward(B, T, h_in, h_tgt, e_in, b0.data(), b1.data(), mix.data(), false).total_loss;
+
+        slot.param->copy_from_host_raw(p_orig.data(), p_orig.size() * sizeof(float));
+        const double num_g = (lp - lm) / (2.0 * static_cast<double>(eps));
+        const double ana_g = static_cast<double>(ag[best_idx]);
+        const double rel = std::fabs(num_g - ana_g) / std::max(1e-4, std::max(std::fabs(num_g), std::fabs(ana_g)));
+        if (rel > worst_rel) {
+            worst_rel = rel;
+            worst_name = slot.name;
+        }
+        std::printf("  [gradcheck %-18s] ana=%+.6f num=%+.6f rel=%.5f\n",
+                    slot.name.c_str(), ana_g, num_g, rel);
+        CHECK(rel < 1e-2);
+    }
+    std::printf("  [gradcheck summary] worst_rel=%.5f (%s)\n", worst_rel, worst_name.c_str());
+
+    // Also verify AdamW reduces loss cleanly over 30 steps on this batch
+    double loss0 = base_m.total_loss, loss_last = loss0;
+    for (int step = 0; step < 30; ++step) {
+        const auto m = trainer.forward_backward(B, T, h_in, h_tgt, e_in, b0.data(), b1.data(), mix.data(), true);
+        trainer.step_adamw(1.0f);
+        loss_last = m.total_loss;
+    }
+    std::printf("  [overfit check] loss %.4f -> %.4f\n", loss0, loss_last);
+    CHECK(loss_last < loss0 * 0.8f);
+    std::printf("PASS test_draft_trainer_grad_check\n");
+}
+
 }  // namespace
 
 int main() {
@@ -564,6 +698,7 @@ int main() {
     test_hybrid_truncate_and_helpers();
     test_speculative_equivalence();
     test_qwen4_scale_draft_latency();
+    test_draft_trainer_grad_check();
     if (g_fails > 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_fails);
         return 1;

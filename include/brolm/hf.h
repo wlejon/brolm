@@ -232,7 +232,7 @@ public:
     brotensor::Device device() const;
     brotensor::Dtype compute_dtype() const;
 
-    // ── speculative drafting (optional EAGLE-PLE micro-drafter) ──
+    // ── speculative drafting (optional EAGLE-PLE / Qwen4-MTP micro-drafter) ──
     void load_draft(const std::string& dir, int draft_k = 4);
     bool has_draft() const;
     int draft_k() const;
@@ -240,6 +240,10 @@ public:
     const DraftModel* draft_model() const;
     SpecStats last_spec_stats() const;
     void set_last_spec_stats(const SpecStats& s);
+    // When true on a hybrid model, forward(..., &hidden) and forward_last(..., &hidden)
+    // output the pre-mixer multi-stream residual (L, S * H) FP32 instead of (L, H).
+    void set_capture_hyper_streams(bool v);
+    bool capture_hyper_streams() const;
     void forward_embeds(const brotensor::Tensor& embeds, int L, brotensor::Tensor& logits,
                         brotensor::Tensor* hidden = nullptr);
 

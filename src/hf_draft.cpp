@@ -23,6 +23,21 @@
 
 namespace brolm::hf {
 
+// Internal hooks implemented in src/hf_draft_mtp.cpp for model_type == "brolm_qwen4_mtp_draft".
+std::shared_ptr<MtpDraftWeights> mtp_load_weights(const DraftConfig& cfg,
+                                                  const brotensor::safetensors::File& sf,
+                                                  brotensor::Device dev,
+                                                  brotensor::Dtype dt);
+void mtp_reset_state(const DraftConfig& cfg, const MtpDraftWeights& w, DraftState& s, int max_seq);
+void mtp_advance(const DraftConfig& cfg, const MtpDraftWeights& w, DraftState& s, const Model& teacher,
+                 const brotensor::Tensor& h_prev, const int32_t* tok_ids, int L);
+void mtp_step_draft(const DraftConfig& cfg, const MtpDraftWeights& w, const brotensor::Tensor& w_head_short,
+                    DraftState& s, const Model& teacher, const brotensor::Tensor* h_override,
+                    int32_t tok_id, bool greedy_argmax, int32_t& out_short_idx,
+                    std::vector<float>* out_logits_short);
+double mtp_bench_step_ms(const DraftConfig& cfg, const MtpDraftWeights& w, const brotensor::Tensor& w_head_short,
+                         const Model& teacher, int steps);
+
 namespace bt = brotensor;
 namespace st = brotensor::safetensors;
 namespace fs = std::filesystem;
@@ -130,7 +145,12 @@ DraftConfig DraftConfig::from_json(const std::string& json_text) {
         const auto* v = root.find(k);
         return (v && v->is_number()) ? static_cast<float>(v->as_number()) : def;
     };
+    auto gs = [&](const char* k, const std::string& def) {
+        const auto* v = root.find(k);
+        return (v && v->is_string()) ? v->as_string() : def;
+    };
     DraftConfig c;
+    c.model_type = gs("model_type", c.model_type);
     c.teacher_hidden = gi("teacher_hidden", c.teacher_hidden);
     c.hidden = gi("hidden", c.hidden);
     c.intermediate = gi("intermediate", c.intermediate);
@@ -143,13 +163,21 @@ DraftConfig DraftConfig::from_json(const std::string& json_text) {
     c.eos_token_id = gi("eos_token_id", c.eos_token_id);
     c.rope_theta = gf("rope_theta", c.rope_theta);
     c.rms_norm_eps = gf("rms_norm_eps", c.rms_norm_eps);
+    c.num_streams = gi("num_streams", c.num_streams);
+    c.hc_lowrank = gi("hc_lowrank", c.hc_lowrank);
+    c.n_q = gi("n_q", c.n_q);
+    c.n_kv = gi("n_kv", c.n_kv);
+    c.rotary_dim = gi("rotary_dim", c.rotary_dim);
+    c.shared_inter = gi("shared_inter", c.shared_inter);
+    c.distilled_inter = gi("distilled_inter", c.distilled_inter);
+    c.step2_rank = gi("step2_rank", c.step2_rank);
     return c;
 }
 
 std::string DraftConfig::to_json() const {
     std::ostringstream ss;
     ss << "{\n"
-       << "  \"model_type\": \"brolm_eagle_ple_draft\",\n"
+       << "  \"model_type\": \"" << model_type << "\",\n"
        << "  \"teacher_hidden\": " << teacher_hidden << ",\n"
        << "  \"hidden\": " << hidden << ",\n"
        << "  \"intermediate\": " << intermediate << ",\n"
@@ -161,7 +189,15 @@ std::string DraftConfig::to_json() const {
        << "  \"vocab_size\": " << vocab_size << ",\n"
        << "  \"eos_token_id\": " << eos_token_id << ",\n"
        << "  \"rope_theta\": " << rope_theta << ",\n"
-       << "  \"rms_norm_eps\": " << rms_norm_eps << "\n"
+       << "  \"rms_norm_eps\": " << rms_norm_eps << ",\n"
+       << "  \"num_streams\": " << num_streams << ",\n"
+       << "  \"hc_lowrank\": " << hc_lowrank << ",\n"
+       << "  \"n_q\": " << n_q << ",\n"
+       << "  \"n_kv\": " << n_kv << ",\n"
+       << "  \"rotary_dim\": " << rotary_dim << ",\n"
+       << "  \"shared_inter\": " << shared_inter << ",\n"
+       << "  \"distilled_inter\": " << distilled_inter << ",\n"
+       << "  \"step2_rank\": " << step2_rank << "\n"
        << "}\n";
     return ss.str();
 }
@@ -177,7 +213,8 @@ std::unique_ptr<DraftModel> DraftModel::load(const std::string& dir, const Model
         fail("draft vocab_size (" + std::to_string(cfg.vocab_size) + ") != teacher vocab_size (" +
              std::to_string(teacher.arch().vocab_size) + ")");
     }
-    if (cfg.heads * cfg.head_dim != cfg.hidden) fail("draft heads * head_dim != hidden");
+    const bool is_mtp = (cfg.model_type == "brolm_qwen4_mtp_draft");
+    if (!is_mtp && cfg.heads * cfg.head_dim != cfg.hidden) fail("draft heads * head_dim != hidden");
 
     std::unique_ptr<DraftModel> m(new DraftModel());
     m->cfg_ = cfg;
@@ -199,6 +236,15 @@ std::unique_ptr<DraftModel> DraftModel::load(const std::string& dir, const Model
         m->vocab_to_short_[static_cast<std::size_t>(id)] = i;
     }
 
+    const int H = cfg.teacher_hidden;
+    const bt::Dtype head_dt = (m->dev_.is_gpu() && H % 256 == 0 && m->dt_ == bt::Dtype::FP16) ? bt::Dtype::Q4_K : m->dt_;
+    teacher.slice_lm_head(m->shortlist_ids_.data(), cfg.shortlist_size, head_dt, m->w_head_short_);
+
+    if (is_mtp) {
+        m->mtp_ = mtp_load_weights(cfg, sf, m->dev_, m->dt_);
+        return m;
+    }
+
     if (cfg.ple_buckets > 0) {
         m->ple_view_ = &sf.get("ple_table.weight");
         if (m->ple_view_->numel() != static_cast<int64_t>(cfg.ple_buckets) * cfg.hidden) {
@@ -206,7 +252,7 @@ std::unique_ptr<DraftModel> DraftModel::load(const std::string& dir, const Model
         }
     }
 
-    const int H = cfg.teacher_hidden, D = cfg.hidden, I = cfg.intermediate;
+    const int D = cfg.hidden, I = cfg.intermediate;
     m->g_h_ = upload_f32_vec(sf, "g_h", H, m->dev_);
     m->g_e_ = upload_f32_vec(sf, "g_e", H, m->dev_);
     m->w_he_ = upload_mat(sf, "w_he.weight", D, 2 * H, m->dev_, m->dt_);
@@ -223,10 +269,6 @@ std::unique_ptr<DraftModel> DraftModel::load(const std::string& dir, const Model
     }
     m->final_g_ = upload_f32_vec(sf, "final_g", D, m->dev_);
     m->w_out_ = upload_mat(sf, "w_out.weight", H, D, m->dev_, m->dt_);
-
-    // Slice shortlist rows directly from teacher's lm_head (Q4_K on GPU when H % 256 == 0).
-    const bt::Dtype head_dt = (m->dev_.is_gpu() && H % 256 == 0 && m->dt_ == bt::Dtype::FP16) ? bt::Dtype::Q4_K : m->dt_;
-    teacher.slice_lm_head(m->shortlist_ids_.data(), cfg.shortlist_size, head_dt, m->w_head_short_);
 
     m->inv_freq_.resize(static_cast<std::size_t>(cfg.head_dim / 2));
     for (int i = 0; i < cfg.head_dim / 2; ++i) {
@@ -281,6 +323,10 @@ void DraftModel::gather_ple_f32(int32_t prev2, int32_t prev1, int32_t cur, float
 }
 
 void DraftModel::reset(DraftState& s, int max_seq) const {
+    if (mtp_) {
+        mtp_reset_state(cfg_, *mtp_, s, max_seq);
+        return;
+    }
     const int H = cfg_.teacher_hidden, D = cfg_.hidden, hd = cfg_.head_dim;
     const bool realloc = s.max_seq < max_seq || static_cast<int>(s.K.size()) != cfg_.layers;
     s.len = 0;
@@ -316,6 +362,10 @@ void DraftModel::truncate(DraftState& s, int new_len, int32_t prev2, int32_t pre
 void DraftModel::advance(DraftState& s, const Model& teacher, const bt::Tensor& h_prev,
                          const int32_t* tok_ids, int L) const {
     if (L <= 0) return;
+    if (mtp_) {
+        mtp_advance(cfg_, *mtp_, s, teacher, h_prev, tok_ids, L);
+        return;
+    }
     const int H = cfg_.teacher_hidden, D = cfg_.hidden, hd = cfg_.head_dim, heads = cfg_.heads;
     if (s.len + L > s.max_seq) fail("DraftState KV cache overflow");
     ensure_rope(s.len + L);
@@ -394,6 +444,11 @@ void DraftModel::advance(DraftState& s, const Model& teacher, const bt::Tensor& 
 void DraftModel::step_draft(DraftState& s, const Model& teacher, const bt::Tensor* h_override,
                             int32_t tok_id, bool greedy_argmax, int32_t& out_short_idx,
                             std::vector<float>* out_logits_short) const {
+    if (mtp_) {
+        mtp_step_draft(cfg_, *mtp_, w_head_short_, s, teacher, h_override, tok_id, greedy_argmax,
+                       out_short_idx, out_logits_short);
+        return;
+    }
     const int H = cfg_.teacher_hidden, D = cfg_.hidden, hd = cfg_.head_dim, heads = cfg_.heads;
     const int pos = s.len;
     if (pos >= s.max_seq) fail("DraftState KV cache overflow");
@@ -464,8 +519,7 @@ void DraftModel::step_draft(DraftState& s, const Model& teacher, const bt::Tenso
             bt::add_inplace(s.u, s.proj);
         }
         bt::rms_norm_forward(s.u, final_g_, cfg_.rms_norm_eps, s.x);
-        lin(w_out_, s.x, s.h_delta);
-        bt::add_inplace(s.h_cur, s.h_delta);
+        lin(w_out_, s.x, s.h_cur);
         lin(w_head_short_, s.h_cur, s.logits_short);
         bt::argmax_rows(s.logits_short, s.argmax_d);
     };
@@ -511,6 +565,9 @@ void DraftModel::step_draft(DraftState& s, const Model& teacher, const bt::Tenso
 }
 
 double DraftModel::bench_step_ms(const Model& teacher, int steps) const {
+    if (mtp_) {
+        return mtp_bench_step_ms(cfg_, *mtp_, w_head_short_, teacher, steps);
+    }
     DraftState s;
     reset(s, steps + 16);
     bt::Tensor h0 = bt::Tensor::zeros_on(dev_, 1, cfg_.teacher_hidden, dt_);
