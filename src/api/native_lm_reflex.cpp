@@ -1,0 +1,155 @@
+// Bronze JS bindings for standalone sub-millisecond Qwen4-distilled ReflexModel:
+//   bro.lm.loadReflex(dir, opts?) -> { model: LMReflexModel, tokenizer: QwenTokenizer }
+
+#include "host_lm_internal.h"
+#include "object_builder.h"
+
+#include "brolm/hf_reflex.h"
+#include "brolm/qwen_tokenizer.h"
+
+#include <algorithm>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace brolm::api {
+
+struct HostReflexModel {
+    std::unique_ptr<brolm::hf::ReflexModel> model;
+    std::shared_ptr<brolm::qwen::Tokenizer> tok;
+    int defaultEos = -1;
+    brotensor::Device device = brotensor::Device::CPU;
+    std::once_flag slPiecesOnce;
+    std::vector<std::string> slPieces;
+
+    const std::vector<std::string>& shortlistPieces() {
+        std::call_once(slPiecesOnce, [this] {
+            if (!model || !tok) return;
+            const auto& sl = model->shortlist_ids();
+            slPieces.resize(sl.size());
+            for (size_t i = 0; i < sl.size(); ++i) {
+                slPieces[i] = tok->decode(std::vector<int32_t>{sl[i]});
+            }
+        });
+        return slPieces;
+    }
+};
+
+HostClass g_reflexModelClass;
+
+static HostReflexModel* hostReflexOf(Value v) {
+    if (!ev::isObject(v)) return nullptr;
+    return static_cast<HostReflexModel*>(g_reflexModelClass.unwrap(v));
+}
+
+static void decorateReflexModel(ObjectBuilder& b) {
+    b.accessor("vocabSize", [](Value self, std::span<const Value>) {
+        auto* w = hostReflexOf(self);
+        return ev::fromDouble(w && w->model ? w->model->config().vocab_size : 0);
+    });
+    b.accessor("shortlistSize", [](Value self, std::span<const Value>) {
+        auto* w = hostReflexOf(self);
+        return ev::fromDouble(w && w->model ? w->model->config().shortlist_size : 0);
+    });
+    b.accessor("hiddenSize", [](Value self, std::span<const Value>) {
+        auto* w = hostReflexOf(self);
+        return ev::fromDouble(w && w->model ? w->model->config().hidden : 0);
+    });
+    b.accessor("numLayers", [](Value self, std::span<const Value>) {
+        auto* w = hostReflexOf(self);
+        return ev::fromDouble(w && w->model ? w->model->config().layers : 0);
+    });
+    b.accessor("eosId", [](Value self, std::span<const Value>) {
+        auto* w = hostReflexOf(self);
+        return ev::fromDouble(w ? w->defaultEos : -1);
+    });
+
+    b.def("generate", 1, [](Value self, std::span<const Value> a) -> Value {
+        auto* w = hostReflexOf(self);
+        if (!w || !w->model) return ev::throwTypeError("LMReflexModel.generate: not an LMReflexModel");
+        if (a.empty()) return ev::throwTypeError("LMReflexModel.generate(promptIds, opts?): promptIds required");
+        std::vector<int32_t> prompt = readInt32Array(a[0]);
+        if (prompt.empty()) return ev::throwTypeError("LMReflexModel.generate: promptIds must be non-empty");
+
+        brolm::detail::GenerateOptions opts;
+        int eos_id = w->defaultEos;
+        if (a.size() >= 2 && ev::isObject(a[1])) {
+            opts = parseGenerateOptions(a[1]);
+            double d = 0;
+            if (propNumber(a[1], "eosId", d)) eos_id = static_cast<int>(d);
+        }
+        try {
+            brotensor::DeviceScope scope(w->device);
+            const std::vector<std::string>* pieces = opts.grammar ? &w->shortlistPieces() : nullptr;
+            auto ids = w->model->generate(prompt, eos_id, opts, pieces);
+            return makeInt32Array(ids.data(), ids.size());
+        } catch (const std::exception& e) {
+            return ev::throwError(std::string("LMReflexModel.generate: ") + e.what());
+        }
+    });
+
+    b.def("benchStepMs", 0, [](Value self, std::span<const Value> a) -> Value {
+        auto* w = hostReflexOf(self);
+        if (!w || !w->model) return ev::throwTypeError("LMReflexModel.benchStepMs: not an LMReflexModel");
+        int steps = 128;
+        if (!a.empty() && ev::isNumber(a[0])) steps = std::max(1, static_cast<int>(ev::toDouble(a[0])));
+        try {
+            brotensor::DeviceScope scope(w->device);
+            return ev::fromDouble(w->model->bench_step_ms(steps));
+        } catch (const std::exception& e) {
+            return ev::throwError(std::string("LMReflexModel.benchStepMs: ") + e.what());
+        }
+    });
+}
+
+void registerLMReflexClass() {
+    g_reflexModelClass.install("LMReflexModel", 0, nullptr, decorateReflexModel);
+}
+
+Value js_loadReflex(Value, std::span<const Value> a) {
+    namespace fs = std::filesystem;
+    if (a.empty() || !ev::isString(a[0]))
+        return ev::throwTypeError("loadReflex(dir, opts?): dir string required");
+    const std::string dir = resolvePath(ev::toUtf8(a[0]));
+    std::string tokPath;
+    brotensor::init();
+    brotensor::Device dev = autoDevice();
+    if (a.size() >= 2 && ev::isObject(a[1])) {
+        propString(a[1], "tokenizerPath", tokPath);
+        std::string err;
+        if (!parseDeviceOpt(a[1], dev, err)) return ev::throwTypeError(err);
+    }
+    if (PathRefusal r = checkReadAccess({dir})) return throwRefusal(r);
+    if (tokPath.empty()) {
+        for (const fs::path& p : {fs::path(dir) / "tokenizer.json", fs::path(dir) / "tokenizer-compat" / "tokenizer.json"}) {
+            if (fs::exists(p)) { tokPath = p.string(); break; }
+        }
+        if (tokPath.empty())
+            return ev::throwTypeError("loadReflex: no tokenizer.json in " + dir + " (pass opts.tokenizerPath)");
+    } else {
+        tokPath = resolvePath(tokPath);
+        if (PathRefusal r = checkReadAccess({tokPath})) return throwRefusal(r);
+    }
+
+    try {
+        auto hw = std::make_unique<HostReflexModel>();
+        hw->device = dev;
+        {
+            brotensor::DeviceScope scope(dev);
+            hw->model = brolm::hf::ReflexModel::load(dir);
+        }
+        hw->tok = std::make_shared<brolm::qwen::Tokenizer>(brolm::qwen::Tokenizer::from_tokenizer_json(tokPath));
+        hw->defaultEos = hw->model->config().eos_token_id;
+        auto tok = hw->tok;
+        ObjectBuilder res;
+        res.set("model", g_reflexModelClass.createInstance(std::move(hw)));
+        res.set("tokenizer", makeQwenTokenizerValue(tok));
+        return res.build();
+    } catch (const std::exception& e) {
+        return ev::throwError(std::string("loadReflex: ") + e.what());
+    }
+}
+
+}  // namespace brolm::api

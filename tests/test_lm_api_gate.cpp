@@ -306,6 +306,51 @@ void runAccessGateTests() {
         st::write_file((ddir / "model.safetensors").string(), ents);
     }
 
+    // Also verify standalone bro.lm.loadReflex (zero teacher model loaded)
+    const fs::path rdir = froot / "reflex";
+    fs::create_directories(rdir);
+    fs::copy_file(mdir / "tokenizer.json", rdir / "tokenizer.json");
+    {
+        std::ofstream cf(rdir / "config.json");
+        cf << R"({
+  "model_type": "brolm_qwen4_reflex_micro",
+  "hidden": 16,
+  "intermediate": 32,
+  "layers": 1,
+  "heads": 2,
+  "head_dim": 8,
+  "ple_buckets": 16,
+  "shortlist_size": 16,
+  "vocab_size": 32,
+  "eos_token_id": 31,
+  "rope_theta": 10000.0,
+  "rms_norm_eps": 1e-6
+})";
+        std::vector<int32_t> sl(16);
+        for (int i = 0; i < 16; ++i) sl[static_cast<size_t>(i)] = i * 2;
+        std::vector<std::vector<float>> rbufs;
+        std::vector<st::WriteEntry> rents;
+        rbufs.reserve(16);
+        auto add_rf = [&](const std::string& n, std::vector<int64_t> sh, bool ones = false) {
+            int64_t tot = 1;
+            for (auto d : sh) tot *= d;
+            rbufs.emplace_back(static_cast<size_t>(tot), ones ? 1.0f : 0.02f);
+            rents.push_back({n, st::Dtype::F32, sh, rbufs.back().data(), rbufs.back().size() * 4});
+        };
+        rents.push_back({"shortlist_ids", st::Dtype::I32, {16}, sl.data(), sl.size() * 4});
+        add_rf("tok_embed.weight", {16, 16});
+        add_rf("ple_table.weight", {16, 16});
+        add_rf("layers.0.ln1.weight", {16}, true);
+        add_rf("layers.0.qkv.weight", {48, 16});
+        add_rf("layers.0.o.weight", {16, 16});
+        add_rf("layers.0.ln2.weight", {16}, true);
+        add_rf("layers.0.gate_up.weight", {64, 16});
+        add_rf("layers.0.down.weight", {16, 32});
+        add_rf("final_norm.weight", {16}, true);
+        add_rf("lm_head_short.weight", {16, 16});
+        st::write_file((rdir / "model.safetensors").string(), rents);
+    }
+
     const std::string res = evalString(
         "(function() {\n"
         "  const plain = bro.lm.loadHf(" + js(mdir) + ", { device: 'cpu' });\n"
@@ -323,9 +368,14 @@ void runAccessGateTests() {
         "  const h = bro.lm.generate(pair.model, p, { maxNewTokens: 16, stopOnEos: false, draftStep: 4, sampling: { temperature: 0 }, onDone(ids) { asyncIds = Array.from(ids); } });\n"
         "  h.wait();\n"
         "  if (!asyncIds || asyncIds.join(',') !== r0.join(',')) return 'async mismatch: ' + asyncIds;\n"
+        "  const rx = bro.lm.loadReflex(" + js(rdir) + ", { device: 'cpu' });\n"
+        "  if (rx.model.shortlistSize !== 16 || rx.model.numLayers !== 1) return 'reflex meta mismatch';\n"
+        "  const rgen = Array.from(rx.model.generate(p, { maxNewTokens: 8, stopOnEos: false, sampling: { temperature: 0 } }));\n"
+        "  if (rgen.length !== 8) return 'reflex gen len=' + rgen.length;\n"
+        "  if (!(rx.model.benchStepMs(4) >= 0)) return 'reflex benchStepMs failed';\n"
         "  return 'ok';\n"
         "})()");
     fs::remove_all(froot, ec);
-    GCHECK(res == "ok", "loadHf draft API test failed: " + res);
-    std::cout << "  loadHf draftPath/draftStep/hasDraft [PASS]" << std::endl;
+    GCHECK(res == "ok", "loadHf draft & loadReflex API test failed: " + res);
+    std::cout << "  loadHf draftPath/draftStep/hasDraft & loadReflex [PASS]" << std::endl;
 }

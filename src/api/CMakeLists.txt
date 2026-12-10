@@ -2,6 +2,7 @@ add_library(brolm_api STATIC
     api.cpp
     native_lm_tokenizer.cpp
     native_lm_model.cpp
+    native_lm_reflex.cpp
     native_lm_vl.cpp
     native_lm_clip.cpp
     native_lm_laya.cpp

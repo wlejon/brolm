@@ -292,6 +292,7 @@ extern HostClass g_mistralTokenizerClass;
 extern HostClass g_gemmaTokenizerClass;
 extern HostClass g_llama3TokenizerClass;
 extern HostClass g_lmModelClass;
+extern HostClass g_reflexModelClass;
 extern HostClass g_qwen35ModelClass;
 extern HostClass g_qwen3VLModelClass;
 extern HostClass g_clipModelClass;
@@ -800,6 +801,8 @@ Value rejectWithRefusal(Value promise, const PathRefusal& refusal);
 
 void registerLMTokenizerClasses();
 void registerLMModelClasses();
+void registerLMReflexClass();
+Value js_loadReflex(Value, std::span<const Value> a);
 void registerLMVLClasses();
 void registerLMClipClasses();
 void registerLMLayaClasses();

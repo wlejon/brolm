@@ -74,6 +74,7 @@ Value rejectWithRefusal(Value promise, const PathRefusal& refusal) {
 void installLM() {
     registerLMTokenizerClasses();
     registerLMModelClasses();
+    registerLMReflexClass();
     registerLMVLClasses();
     registerLMClipClasses();
     registerLMLayaClasses();
@@ -115,6 +116,7 @@ void installLM() {
     lmObj.def("loadMistral", 1, js_loadMistral);
     lmObj.def("loadGemma2", 1, js_loadGemma2);
     lmObj.def("loadHf", 1, js_loadHf);
+    lmObj.def("loadReflex", 1, js_loadReflex);
     lmObj.def("loadModel", 1, js_loadQwen);
     lmObj.def("loadQwen35", 1, js_loadQwen35);
     lmObj.def("loadQwen3VL", 1, js_loadQwen3VL);
@@ -138,6 +140,7 @@ void installLM() {
     lmObj.set("GemmaTokenizer", g_gemmaTokenizerClass.constructor());
     lmObj.set("Llama3Tokenizer", g_llama3TokenizerClass.constructor());
     lmObj.set("LMModel", g_lmModelClass.constructor());
+    lmObj.set("LMReflexModel", g_reflexModelClass.constructor());
     lmObj.set("Qwen35Model", g_qwen35ModelClass.constructor());
     lmObj.set("Qwen3VLModel", g_qwen3VLModelClass.constructor());
     lmObj.set("ClipModel", g_clipModelClass.constructor());
