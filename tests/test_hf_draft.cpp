@@ -311,7 +311,9 @@ void test_hybrid_truncate_and_helpers() {
         CHECK(std::fabs(dot - l_vec[static_cast<std::size_t>(sl_ids[r])]) < 2e-3f);
     }
 
-    fs::remove_all(dir);
+    m.reset();  // Windows does not delete a file the model has open
+    std::error_code ec;
+    fs::remove_all(dir, ec);
     std::printf("PASS test_hybrid_truncate_and_helpers\n");
 }
 
@@ -488,8 +490,10 @@ void test_speculative_equivalence() {
         for (int32_t id : got) CHECK(id >= 0 && id < 128);
     }
 
-    fs::remove_all(hdir);
-    fs::remove_all(ddir);
+    m.reset();  // Windows does not delete a file the model has open
+    std::error_code ec;
+    fs::remove_all(hdir, ec);
+    fs::remove_all(ddir, ec);
     std::printf("PASS test_speculative_equivalence\n");
 }
 
@@ -564,8 +568,10 @@ void test_qwen4_scale_draft_latency() {
                 ms, 1000.0 / ms);
     CHECK(ms < 1.0);
 
-    fs::remove_all(tdir);
-    fs::remove_all(ddir);
+    m.reset();  // Windows does not delete a file the model has open
+    std::error_code ec;
+    fs::remove_all(tdir, ec);
+    fs::remove_all(ddir, ec);
     std::printf("PASS test_qwen4_scale_draft_latency\n");
 }
 
