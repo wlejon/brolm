@@ -97,6 +97,19 @@ struct Reader {
             std::memcpy(o.data() + i * cols, h.data() + static_cast<std::size_t>((*sel)[i]) * cols, cols * sizeof(float));
         return matmul(o, static_cast<int>(sel->size()), cols, allow_q8);
     }
+    void append_rows(std::vector<float>& dst, const std::vector<float>& h, int cols,
+                     const std::vector<int32_t>* sel = nullptr) const {
+        if (!sel) {
+            dst.insert(dst.end(), h.begin(), h.end());
+            return;
+        }
+        const std::size_t base = dst.size();
+        dst.resize(base + sel->size() * static_cast<std::size_t>(cols));
+        for (std::size_t i = 0; i < sel->size(); ++i)
+            std::memcpy(dst.data() + base + i * static_cast<std::size_t>(cols),
+                        h.data() + static_cast<std::size_t>((*sel)[i]) * static_cast<std::size_t>(cols),
+                        static_cast<std::size_t>(cols) * sizeof(float));
+    }
     bt::Tensor plain(const Entry& x, int rows, int cols) const {
         std::vector<float> h = f32(x, static_cast<int64_t>(rows) * cols);
         return bt::Tensor::from_host_on(dev, h.data(), rows, cols);
@@ -267,33 +280,46 @@ std::unique_ptr<Hybrid> Hybrid::build(const HfConfig& cfg, const Tensors& t, Arc
         load_hc(p + "attn_hyper_connection.", lw.ahc, true);
         load_hc(p + "mlp_hyper_connection.", lw.mhc, true);
         if (lw.full) {
-            const Entry& qp = rd.L(i, "self_attn.q_proj.weight");
-            lw.q = rd.mm(qp, 2 * a.n_q * HD, H, &q_rows);
-            lw.gate = rd.mm(qp, 2 * a.n_q * HD, H, &g_rows);
-            lw.k = rd.mm(rd.L(i, "self_attn.k_proj.weight"), a.n_kv * HD, H, &k_rows);
-            lw.v = rd.mm(rd.L(i, "self_attn.v_proj.weight"), a.n_kv * HD, H);
-            lw.o = rd.mm(rd.L(i, "self_attn.o_proj.weight"), H, a.n_q * HD);
-            lw.q_norm = rd.gain(rd.L(i, "self_attn.q_norm.weight"), HD, 1.0f, &hd_perm);
-            lw.k_norm = rd.gain(rd.L(i, "self_attn.k_norm.weight"), HD, 1.0f, &hd_perm);
+            const int QD = a.n_q * HD, KVD = a.n_kv * HD, IX = a.ix_heads > 0 ? a.ix_hd : 0;
+            std::vector<float> stk;
+            stk.reserve(static_cast<std::size_t>(2 * QD + 2 * KVD + IX) * static_cast<std::size_t>(H));
+            const std::vector<float> qh = rd.f32(rd.L(i, "self_attn.q_proj.weight"), static_cast<int64_t>(2 * QD) * H);
+            rd.append_rows(stk, qh, H, &q_rows);
+            rd.append_rows(stk, qh, H, &g_rows);
+            rd.append_rows(stk, rd.f32(rd.L(i, "self_attn.k_proj.weight"), static_cast<int64_t>(KVD) * H), H, &k_rows);
+            rd.append_rows(stk, rd.f32(rd.L(i, "self_attn.v_proj.weight"), static_cast<int64_t>(KVD) * H), H);
             if (a.ix_heads > 0) {
-                const Entry& ip = rd.L(i, "self_attn.indexer.index_qk_proj.weight");
-                const int IX = a.ix_hd, total = (a.ix_heads + 1) * IX;
-                lw.ix_q = rd.mm(ip, total, H, &ixq_rows);
-                lw.ix_k = rd.mm(ip, total, H, &ixk_rows);
+                const int total = (a.ix_heads + 1) * IX;
+                const std::vector<float> ih =
+                    rd.f32(rd.L(i, "self_attn.indexer.index_qk_proj.weight"), static_cast<int64_t>(total) * H);
+                rd.append_rows(stk, ih, H, &ixk_rows);
+                std::vector<float> iq;
+                rd.append_rows(iq, ih, H, &ixq_rows);
+                lw.ix_q = rd.matmul(iq, a.ix_heads * IX, H);
                 lw.ix_qn = rd.gain(rd.L(i, "self_attn.indexer.q_layernorm.weight"), IX, 1.0f, &ix_perm);
                 lw.ix_kn = rd.gain(rd.L(i, "self_attn.indexer.k_layernorm.weight"), IX, 1.0f, &ix_perm);
             }
+            lw.qgkvi = rd.matmul(stk, 2 * QD + 2 * KVD + IX, H);
+            lw.o = rd.mm(rd.L(i, "self_attn.o_proj.weight"), H, QD);
+            lw.q_norm = rd.gain(rd.L(i, "self_attn.q_norm.weight"), HD, 1.0f, &hd_perm);
+            lw.k_norm = rd.gain(rd.L(i, "self_attn.k_norm.weight"), HD, 1.0f, &hd_perm);
         } else {
             const int KD = a.lk_heads * a.lk_dim, VD = a.lv_heads * a.lv_dim, C = 2 * KD + VD;
-            lw.qkv = rd.mm(rd.L(i, "linear_attn.in_proj_qkv.weight"), C, H);
-            lw.z = rd.mm(rd.L(i, "linear_attn.in_proj_z.weight"), VD, H);
-            lw.a = rd.mm(rd.L(i, "linear_attn.in_proj_a.weight"), a.lv_heads, H, nullptr, 1.0f, false);
-            lw.b = rd.mm(rd.L(i, "linear_attn.in_proj_b.weight"), a.lv_heads, H, nullptr, 1.0f, false);
+            std::vector<float> qkvz = rd.f32(rd.L(i, "linear_attn.in_proj_qkv.weight"), static_cast<int64_t>(C) * H);
+            rd.append_rows(qkvz, rd.f32(rd.L(i, "linear_attn.in_proj_z.weight"), static_cast<int64_t>(VD) * H), H);
+            lw.qkvz = rd.matmul(qkvz, C + VD, H);
+            std::vector<float> ab =
+                rd.f32(rd.L(i, "linear_attn.in_proj_a.weight"), static_cast<int64_t>(a.lv_heads) * H);
+            rd.append_rows(ab, rd.f32(rd.L(i, "linear_attn.in_proj_b.weight"), static_cast<int64_t>(a.lv_heads) * H),
+                           H);
+            lw.ab = rd.matmul(ab, 2 * a.lv_heads, H, false);
+            std::vector<float> abb = rd.f32(rd.L(i, "linear_attn.dt_bias"), a.lv_heads);
+            abb.resize(static_cast<std::size_t>(2 * a.lv_heads), 0.0f);
+            bt::Tensor db = bt::Tensor::from_host_on(rd.dev, abb.data(), 2 * a.lv_heads, 1);
+            bt::cast(db, lw.ab_bias, y->dt);
             lw.out = rd.mm(rd.L(i, "linear_attn.out_proj.weight"), H, VD);
             lw.conv = rd.plain(rd.L(i, "linear_attn.conv1d.weight"), C, a.conv_k);
             lw.A_log = rd.plain(rd.L(i, "linear_attn.A_log"), a.lv_heads, 1);
-            bt::Tensor db = rd.plain(rd.L(i, "linear_attn.dt_bias"), a.lv_heads, 1);
-            bt::cast(db, lw.dt_bias, y->dt);
             lw.norm = rd.gain(rd.L(i, "linear_attn.norm.weight"), a.lv_dim, 0.0f);
         }
         {

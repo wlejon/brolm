@@ -62,28 +62,28 @@ void Hybrid::indexer_tables(HyState& s, int L, Mode mode) {
     s.sparse = g1 > a.ix_budget / R;
 }
 
-void Hybrid::indexer(HyState& s, const HyLayer& lw, std::size_t li, int L, Mode mode) {
+void Hybrid::indexer(HyState& s, const HyLayer& lw, std::size_t li, int L, Mode mode, const bt::Tensor& ik) {
     const int IX = a.ix_hd, NH = a.ix_heads, R = a.ix_ratio, KG = a.ix_budget / R;
     bt::Tensor& raw = s.ixk[li];
     bt::Tensor& grp = s.ixg[li];
 
-    // Append the rows' raw keys; compress the groups they complete (the
-    // step recompresses its own group, unfinished ones never being read).
-    lin(lw.ix_k, s.x, s.ik);
+    // Append the rows' raw keys (projected alongside q/gate/k/v); compress
+    // the groups they complete (the step recompresses its own group,
+    // unfinished ones never being read).
     auto compress = [&](const bt::Tensor& rows) {
         lin(ix_mean, rows, s.gm);
         bt::rms_norm_forward(s.gm, lw.ix_kn, a.eps, s.gmn);
         bt::rope_apply(s.gmn, s.gcos, s.gsin, IX, 1, s.gmn);
     };
     if (mode == Mode::Prefill) {
-        bt::copy_d2d(s.ik, 0, raw, s.len * IX, L * IX);
+        bt::copy_d2d(ik, 0, raw, s.len * IX, L * IX);
         const int g0 = s.len / R, g1 = (s.len + L) / R;
         if (g1 > g0) {
             compress(flat_view(raw, static_cast<std::size_t>(g0) * R * IX, g1 - g0, R * IX));
             bt::copy_d2d(s.gmn, 0, grp, g0 * IX, (g1 - g0) * IX);
         }
     } else {
-        bt::scatter_rows(s.ik, int_at(s.stage_i, 0), raw);
+        bt::scatter_rows(ik, int_at(s.stage_i, 0), raw);
         const bt::Tensor grouped = bt::Tensor::view(dev, raw.data, raw.rows / R, R * IX, raw.dtype);
         bt::gather_rows(grouped, int_at(s.stage_i, 2), s.gin);
         compress(s.gin);

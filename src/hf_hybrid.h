@@ -83,15 +83,15 @@ struct HyLayer {
     struct Hc {
         bt::Tensor gamma, down, up, inject;
     } ahc, mhc;
-    // full attention: q (rotary rows interleaved), its output gate, k, v, o;
-    // the head norms' gains (FP32, 1 + w, permuted like q / k)
-    bt::Tensor q, gate, k, v, o, q_norm, k_norm;
-    // its QSA indexer: query and key projections (rotary rows interleaved),
+    // full attention: stacked [q (rotary interleaved); gate; k (rotary); v; ix_k (if QSA)],
+    // output proj o, and head norms' gains (FP32, 1 + w, permuted like q / k)
+    bt::Tensor qgkvi, o, q_norm, k_norm;
+    // its QSA indexer: query projection (rotary rows interleaved; key lives in qgkvi),
     // their norms' gains (FP32, 1 + w, permuted alike)
-    bt::Tensor ix_q, ix_k, ix_qn, ix_kn;
-    // Gated DeltaNet: projections, the depthwise conv (C, K) FP32, A_log and
-    // the output norm's gain (FP32), dt_bias (the a projection's bias)
-    bt::Tensor qkv, z, a, b, out, conv, A_log, dt_bias, norm;
+    bt::Tensor ix_q, ix_qn, ix_kn;
+    // Gated DeltaNet: stacked [qkv; z], stacked [a; b] + [dt_bias; 0], out,
+    // depthwise conv (C, K) FP32, A_log and output norm's gain (FP32)
+    bt::Tensor qkvz, ab, ab_bias, out, conv, A_log, norm;
     // experts: router rows [E experts; shared gate], [gate; up] and down of
     // the E experts and the shared one (expert E)
     bt::Tensor router, gate_up, down;
@@ -115,9 +115,9 @@ struct HyState {
     std::vector<int32_t> ctx;              // the last ngram - 1 tokens (eos-padded)
 
     // scratch
-    bt::Tensor h, hn, d, u, x, inj, q, g, k, v, attn, o, qn, kn;
-    bt::Tensor lqkv, lqkv32, lncl, lconv, lv, lqe, lke, la, la32, lb, lb32, lO, lOn, lz, lz32, lo16;
-    bt::Tensor lqi, lki;  // the conv rows each (row, v-head)'s q and k come from, for lrep_rows rows
+    bt::Tensor h, hn, d, u, x, inj, qgkvi, q, g, k, v, attn, o, qn, kn;
+    bt::Tensor lqkvz, lqkv, lqkv32, lncl, lconv, lv, lqke, lab, lab32, la32, lb32, lO, lOn, lz, lz32, lo16;
+    bt::Tensor lqki;  // the conv rows each (row, v-head)'s q then k come from, for lrep_rows rows
     int lrep_rows = -1;
     bt::Tensor rl, rl32, idx, wt, y1, y2;
     bt::Tensor pe, pk, pkn, pv, pqn, pg, pgn, pncl, pcv, pseq, pg32;
@@ -182,7 +182,7 @@ private:
     // The QSA indexer of a full layer: appends the rows' keys, compresses the
     // groups they complete, and when s.sparse selects each row's cache rows
     // into s.sel. The rotary tables of the rows / groups are in place.
-    void indexer(HyState& s, const HyLayer& lw, std::size_t li, int L, Mode mode);
+    void indexer(HyState& s, const HyLayer& lw, std::size_t li, int L, Mode mode, const bt::Tensor& ik);
     // Before a forward of L rows: the indexer's rotary tables (Prefill), s.sparse.
     void indexer_tables(HyState& s, int L, Mode mode);
     void linear_attention(HyState& s, const HyLayer& lw, std::size_t li, int L);
