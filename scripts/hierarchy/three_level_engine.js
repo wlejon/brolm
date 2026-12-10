@@ -262,7 +262,17 @@ function runLevel1Actuate(models, grammars, bus, app, intent, opts) {
       ctrl.flags && ctrl.flags.indexOf('*') >= 0 &&
       vb.cleanControlLabel(ctrl.name, ctrl.role).toLowerCase() === vb.cleanControlLabel(intent.target, '').toLowerCase();
 
-    if (!useCritic || alreadySelectedTarget) {
+    const alreadySetTarget = !injected && op === 'set' &&
+      (ctrl.role === 'textbox' || ctrl.role === 'combobox') &&
+      String(ctrl.value || '').trim().toLowerCase() === String(val || '').trim().toLowerCase() &&
+      vb.cleanControlLabel(ctrl.name, ctrl.role).toLowerCase() === vb.cleanControlLabel(intent.target, '').toLowerCase();
+
+    const idempotentEnterTarget = !injected && op === 'key' && val === 'Enter' &&
+      (ctrl.role === 'textbox' || ctrl.role === 'combobox') &&
+      diffSum.indexOf('=') >= 0 &&
+      vb.cleanControlLabel(ctrl.name, ctrl.role).toLowerCase() === vb.cleanControlLabel(intent.target, '').toLowerCase();
+
+    if (!useCritic || alreadySelectedTarget || alreadySetTarget || idempotentEnterTarget) {
       finalVerdict = 'ok';
       break;
     }

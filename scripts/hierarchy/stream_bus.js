@@ -19,6 +19,24 @@ function parseRevHeader(raw) {
   return { rev: m[1], unchanged: rest === '=', header: first };
 }
 
+function summarizeStreamDiff(raw) {
+  const lines = String(raw || '').split('\n').map(l => l.trim()).filter(Boolean);
+  if (lines.length <= 1) return lines[0] || '';
+  const header = lines[0];
+  const body = lines.slice(1);
+  const hi = [];
+  const lo = [];
+  for (const l of body) {
+    if (l.indexOf('="') >= 0 || l.indexOf('On Light:') >= 0 || l.indexOf('Remove ') >= 0 || l.indexOf('w0 "') >= 0) {
+      hi.push(l);
+    } else {
+      lo.push(l);
+    }
+  }
+  const picked = hi.concat(lo).slice(0, 8);
+  return header + '\n' + picked.join('\n');
+}
+
 function createStreamMultiplexer(bus) {
   const apps = bus.apps.slice();
   const revs = {};
@@ -68,7 +86,7 @@ function createStreamMultiplexer(bus) {
         prevRev,
         rev: revs[app] || prevRev,
         rawDelta: raw,
-        diffSummary: vb.summarizeDiff(raw),
+        diffSummary: summarizeStreamDiff(raw),
       });
     }
 
@@ -149,5 +167,6 @@ function createStreamMultiplexer(bus) {
 
 module.exports = {
   parseRevHeader,
+  summarizeStreamDiff,
   createStreamMultiplexer,
 };
