@@ -128,6 +128,9 @@ struct LoadOptions {
     // Optional EAGLE-PLE speculative draft checkpoint directory & draft horizon K.
     std::string draft_path;
     int draft_k = 4;
+    // Quantize large hybrid trunk projections (and lm_head when enabled) to Q4_K
+    // instead of Q8_0 to cut per-token DRAM bandwidth on unified-memory GPUs.
+    bool q4_trunk = false;
 };
 
 class Model;

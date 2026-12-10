@@ -561,7 +561,7 @@ static void buildGemma2(const std::string& dir, brotensor::Device dev, BuiltLM<b
 // A checkpoint directory through brolm::hf, with its byte-level BPE
 // tokenizer.json (beside the weights or in tokenizer-compat/).
 static void buildHf(const std::string& dir, const std::string& tokPath, const std::string& draftPath,
-                    int draftStep, brotensor::Device dev, BuiltLM<brolm::qwen::Tokenizer>& out) {
+                    int draftStep, bool q4Trunk, brotensor::Device dev, BuiltLM<brolm::qwen::Tokenizer>& out) {
     auto mw = std::make_unique<HostLMModel>();
     mw->device = dev;
     {
@@ -569,6 +569,7 @@ static void buildHf(const std::string& dir, const std::string& tokPath, const st
         brolm::hf::LoadOptions lopts;
         lopts.draft_path = draftPath;
         lopts.draft_k = draftStep;
+        lopts.q4_trunk = q4Trunk;
         mw->model = std::make_unique<HfDecoder>(brolm::hf::Model::load(dir, lopts));
     }
     mw->weights_loaded = true;
@@ -689,6 +690,7 @@ Value js_loadHf(Value, std::span<const Value> a) {
     std::string tokPath;
     std::string draftPath;
     int draftStep = 4;
+    bool q4Trunk = false;
     brotensor::init();
     brotensor::Device dev = autoDevice();
     if (a.size() >= 2 && ev::isObject(a[1])) {
@@ -696,6 +698,7 @@ Value js_loadHf(Value, std::span<const Value> a) {
         propString(a[1], "draftPath", draftPath);
         double ds = 0;
         if (propNumber(a[1], "draftStep", ds)) draftStep = std::max(0, static_cast<int>(ds));
+        propBool(a[1], "q4Trunk", q4Trunk);
         std::string err;
         if (!parseDeviceOpt(a[1], dev, err))
             return ev::throwTypeError(err);
@@ -706,7 +709,7 @@ Value js_loadHf(Value, std::span<const Value> a) {
         if (PathRefusal r = checkReadAccess({draftPath})) return throwRefusal(r);
     }
     if (tokPath.empty()) {
-        for (const fs::path p : {fs::path(dir) / "tokenizer.json", fs::path(dir) / "tokenizer-compat" / "tokenizer.json"})
+        for (const fs::path& p : {fs::path(dir) / "tokenizer.json", fs::path(dir) / "tokenizer-compat" / "tokenizer.json"})
             if (fs::exists(p)) {
                 tokPath = p.string();
                 break;
@@ -720,7 +723,9 @@ Value js_loadHf(Value, std::span<const Value> a) {
 
     using B = BuiltLM<brolm::qwen::Tokenizer>;
     return runLoad<B>(a, 1, "loadHf",
-        [dir, tokPath, draftPath, draftStep, dev](B& b) { buildHf(dir, tokPath, draftPath, draftStep, dev, b); },
+        [dir, tokPath, draftPath, draftStep, q4Trunk, dev](B& b) {
+            buildHf(dir, tokPath, draftPath, draftStep, q4Trunk, dev, b);
+        },
         [](B& b) { return wrapPair(b, [](auto& t) { return makeQwenTokenizerValue(t); }); });
 }
 

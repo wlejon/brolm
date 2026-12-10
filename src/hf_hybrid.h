@@ -167,8 +167,8 @@ struct Hybrid {
 
     // config.json says the checkpoint is a hybrid of this kind.
     static bool detect(const impl::HfConfig& cfg, const impl::Tensors& t);
-    static std::unique_ptr<Hybrid> build(const impl::HfConfig& cfg, const impl::Tensors& t, Arch& arch,
-                                         Model::Config& out_cfg);
+    static std::unique_ptr<Hybrid> build(const impl::HfConfig& cfg, const impl::Tensors& t, const LoadOptions& opts,
+                                         Arch& arch, Model::Config& out_cfg);
 
     void make_state(HyState& s, int max_seq) const;
     // Appends L tokens; `logits` := (1, vocab) for the last one, or (L, vocab).

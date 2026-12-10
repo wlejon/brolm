@@ -62,7 +62,7 @@ int run(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr,
                      "usage: brolm_hf describe|generate|bench|encode <dir> [--ids a,b,c] [--new N] "
-                     "[--prompt N] [--reps R] [--out file] [--bidirectional] [--bf16] "
+                     "[--prompt N] [--reps R] [--out file] [--bidirectional] [--bf16] [--q4-trunk] "
                      "[--draft <dir>] [--draft-k K]\n");
         return 2;
     }
@@ -91,6 +91,7 @@ int run(int argc, char** argv) {
         else if (a == "--out") out = next();
         else if (a == "--bidirectional") opts.bidirectional = true;
         else if (a == "--bf16") opts.bf16 = true;
+        else if (a == "--q4-trunk") opts.q4_trunk = true;
         else if (a == "--draft") opts.draft_path = next();
         else if (a == "--draft-k") opts.draft_k = std::stoi(next());
         else throw std::runtime_error("unknown option " + a);

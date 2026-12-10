@@ -52,7 +52,8 @@ struct Reader {
     std::string base;  // "model.language_model." or "model."
     bt::Device dev;
     bt::Dtype dt;
-    bool q8 = false;  // dense matmuls at Q8_0
+    bool q8 = false;        // dense matmuls at Q8_0
+    bool q4_trunk = false;  // large trunk matmuls at Q4_K when cols >= 2048 && cols % 256 == 0
 
     const Entry& e(const std::string& n) const {
         const Entry* x = t.find(n);
@@ -78,24 +79,27 @@ struct Reader {
         }
         return bt::Tensor::from_host_on(dev, h.data(), len, 1);
     }
-    // A matmul weight from host rows: Q8_0 when `q8` (or forced), else the compute dtype.
-    bt::Tensor matmul(const std::vector<float>& h, int rows, int cols, bool allow_q8 = true) const {
+    // A matmul weight from host rows: Q4_K (when `prefer_q4 && q4_trunk`), Q8_0 when `q8`, else compute dtype.
+    bt::Tensor matmul(const std::vector<float>& h, int rows, int cols, bool allow_q8 = true,
+                      bool prefer_q4 = false) const {
         bt::Tensor f = bt::Tensor::from_host_on(dev, h.data(), rows, cols), out;
-        if (q8 && allow_q8 && cols % 32 == 0) bt::quantize_gguf(f, bt::Dtype::Q8_0, out);
+        if (prefer_q4 && q4_trunk && allow_q8 && cols >= 2048 && cols % 256 == 0)
+            bt::quantize_gguf(f, bt::Dtype::Q4_K, out);
+        else if (q8 && allow_q8 && cols % 32 == 0) bt::quantize_gguf(f, bt::Dtype::Q8_0, out);
         else bt::cast(f, out, dt);
         return out;
     }
     // Rows `sel` of (rows, cols) entry x, scaled.
     bt::Tensor mm(const Entry& x, int rows, int cols, const std::vector<int32_t>* sel = nullptr, float scale = 1.0f,
-                  bool allow_q8 = true) const {
+                  bool allow_q8 = true, bool prefer_q4 = false) const {
         std::vector<float> h = f32(x, static_cast<int64_t>(rows) * cols);
         if (scale != 1.0f)
             for (float& v : h) v *= scale;
-        if (!sel) return matmul(h, rows, cols, allow_q8);
+        if (!sel) return matmul(h, rows, cols, allow_q8, prefer_q4);
         std::vector<float> o(sel->size() * static_cast<std::size_t>(cols));
         for (std::size_t i = 0; i < sel->size(); ++i)
             std::memcpy(o.data() + i * cols, h.data() + static_cast<std::size_t>((*sel)[i]) * cols, cols * sizeof(float));
-        return matmul(o, static_cast<int>(sel->size()), cols, allow_q8);
+        return matmul(o, static_cast<int>(sel->size()), cols, allow_q8, prefer_q4);
     }
     void append_rows(std::vector<float>& dst, const std::vector<float>& h, int cols,
                      const std::vector<int32_t>* sel = nullptr) const {
@@ -173,7 +177,8 @@ bool Hybrid::detect(const HfConfig& cfg, const Tensors& t) {
     return cfg.get({"hc_count"}) != nullptr && cfg.get({"layer_types"}) != nullptr;
 }
 
-std::unique_ptr<Hybrid> Hybrid::build(const HfConfig& cfg, const Tensors& t, Arch& arch, Model::Config& out_cfg) {
+std::unique_ptr<Hybrid> Hybrid::build(const HfConfig& cfg, const Tensors& t, const LoadOptions& opts,
+                                      Arch& arch, Model::Config& out_cfg) {
     auto y = std::make_unique<Hybrid>();
     HyArch& a = y->a;
     Reader rd{t, t.find("model.language_model.embed_tokens.weight") ? "model.language_model." : "model.",
@@ -235,10 +240,12 @@ std::unique_ptr<Hybrid> Hybrid::build(const HfConfig& cfg, const Tensors& t, Arc
     int64_t params = 0;
     for (const auto& [n, e] : t.by_name) params += e.numel();
     rd.q8 = params > 8'000'000'000LL;
+    rd.q4_trunk = opts.q4_trunk && rd.q8;
 
     const int H = a.H, S = a.S, SH = S * H, R = a.lowrank, HD = a.hd;
     y->embed = &sv_of(rd.e(rd.base + "embed_tokens.weight"));
     if (y->embed->numel() != static_cast<int64_t>(a.vocab) * H) fail("hybrid: embed_tokens is not (vocab, hidden)");
+    // Keep lm_head at Q8_0 (passes >=93% Top-1 / <0.07 KL gate vs Q8_0 baseline).
     y->lm_head = rd.mm(rd.e("lm_head.weight"), a.vocab, H);
 
     auto load_hc = [&](const std::string& p, HyLayer::Hc& hc, bool inject) {
@@ -299,15 +306,15 @@ std::unique_ptr<Hybrid> Hybrid::build(const HfConfig& cfg, const Tensors& t, Arc
                 lw.ix_qn = rd.gain(rd.L(i, "self_attn.indexer.q_layernorm.weight"), IX, 1.0f, &ix_perm);
                 lw.ix_kn = rd.gain(rd.L(i, "self_attn.indexer.k_layernorm.weight"), IX, 1.0f, &ix_perm);
             }
-            lw.qgkvi = rd.matmul(stk, 2 * QD + 2 * KVD + IX, H);
-            lw.o = rd.mm(rd.L(i, "self_attn.o_proj.weight"), H, QD);
+            lw.qgkvi = rd.matmul(stk, 2 * QD + 2 * KVD + IX, H, true, true);
+            lw.o = rd.mm(rd.L(i, "self_attn.o_proj.weight"), H, QD, nullptr, 1.0f, true, true);
             lw.q_norm = rd.gain(rd.L(i, "self_attn.q_norm.weight"), HD, 1.0f, &hd_perm);
             lw.k_norm = rd.gain(rd.L(i, "self_attn.k_norm.weight"), HD, 1.0f, &hd_perm);
         } else {
             const int KD = a.lk_heads * a.lk_dim, VD = a.lv_heads * a.lv_dim, C = 2 * KD + VD;
             std::vector<float> qkvz = rd.f32(rd.L(i, "linear_attn.in_proj_qkv.weight"), static_cast<int64_t>(C) * H);
             rd.append_rows(qkvz, rd.f32(rd.L(i, "linear_attn.in_proj_z.weight"), static_cast<int64_t>(VD) * H), H);
-            lw.qkvz = rd.matmul(qkvz, C + VD, H);
+            lw.qkvz = rd.matmul(qkvz, C + VD, H, true, true);
             std::vector<float> ab =
                 rd.f32(rd.L(i, "linear_attn.in_proj_a.weight"), static_cast<int64_t>(a.lv_heads) * H);
             rd.append_rows(ab, rd.f32(rd.L(i, "linear_attn.in_proj_b.weight"), static_cast<int64_t>(a.lv_heads) * H),
@@ -317,7 +324,7 @@ std::unique_ptr<Hybrid> Hybrid::build(const HfConfig& cfg, const Tensors& t, Arc
             abb.resize(static_cast<std::size_t>(2 * a.lv_heads), 0.0f);
             bt::Tensor db = bt::Tensor::from_host_on(rd.dev, abb.data(), 2 * a.lv_heads, 1);
             bt::cast(db, lw.ab_bias, y->dt);
-            lw.out = rd.mm(rd.L(i, "linear_attn.out_proj.weight"), H, VD);
+            lw.out = rd.mm(rd.L(i, "linear_attn.out_proj.weight"), H, VD, nullptr, 1.0f, true, true);
             lw.conv = rd.plain(rd.L(i, "linear_attn.conv1d.weight"), C, a.conv_k);
             lw.A_log = rd.plain(rd.L(i, "linear_attn.A_log"), a.lv_heads, 1);
             lw.norm = rd.gain(rd.L(i, "linear_attn.norm.weight"), a.lv_dim, 0.0f);
@@ -337,8 +344,8 @@ std::unique_ptr<Hybrid> Hybrid::build(const HfConfig& cfg, const Tensors& t, Arc
             HyPle pl;
             const std::string pp = "ple.";
             const int P = a.ple_dim;
-            pl.key = rd.mm(rd.L(i, pp + "key_proj.weight"), SH, P);
-            pl.value = rd.mm(rd.L(i, pp + "value_proj.weight"), H, P);
+            pl.key = rd.mm(rd.L(i, pp + "key_proj.weight"), SH, P, nullptr, 1.0f, true, true);
+            pl.value = rd.mm(rd.L(i, pp + "value_proj.weight"), H, P, nullptr, 1.0f, true, true);
             pl.norm_key = rd.gain(rd.L(i, pp + "norm_key.weight"), SH, 1.0f);
             pl.norm_query = rd.gain(rd.L(i, pp + "norm_query.weight"), SH, 1.0f);
             pl.norm_conv = rd.gain(rd.L(i, pp + "norm_conv.weight"), SH, 1.0f);

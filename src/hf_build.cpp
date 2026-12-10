@@ -164,7 +164,7 @@ using namespace impl;
 
 void Model::Impl::build(const HfConfig& cfg, const Tensors& t, const LoadOptions& opts, Config& out_cfg) {
     if (Hybrid::detect(cfg, t)) {
-        hy = Hybrid::build(cfg, t, a, out_cfg);
+        hy = Hybrid::build(cfg, t, opts, a, out_cfg);
         dev = hy->dev;
         dt = hy->dt;
         return;
