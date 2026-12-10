@@ -77,6 +77,10 @@ public:
     // Returns a copy of this grammar in its current state.
     Grammar clone() const;
 
+    // Synchronizes mutable traversal state from another instance of the same grammar
+    // without reallocating or copying compiled DFA / vocabulary caches.
+    void sync_state_from(const Grammar& other);
+
     // ─── Logit Masking ─────────────────────────────────────────────────────
 
     // Set logits of all invalid next tokens to -INFINITY.

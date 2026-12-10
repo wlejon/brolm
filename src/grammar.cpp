@@ -518,6 +518,19 @@ Grammar Grammar::clone() const {
     return Grammar(*this);
 }
 
+void Grammar::sync_state_from(const Grammar& other) {
+    if (this == &other) return;
+    if (!impl_ || !other.impl_ ||
+        static_cast<bool>(impl_->jit_grammar_) != static_cast<bool>(other.impl_->jit_grammar_)) {
+        *this = other.clone();
+        return;
+    }
+    impl_->active_threads_ = other.impl_->active_threads_;
+    if (impl_->jit_grammar_) {
+        impl_->jit_grammar_->current_state_ = other.impl_->jit_grammar_->current_state_;
+    }
+}
+
 void Grammar::mask_logits(float* logits, int vocab_size,
                           const std::vector<std::string>& vocab_tokens,
                           int eos_id) const {

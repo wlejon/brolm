@@ -184,6 +184,7 @@ std::vector<int32_t> generate_speculative(
     brolm::detail::TokenCallback callback = nullptr,
     const std::atomic<bool>* cancel = nullptr,
     int draft_k_override = -1,
-    SpecStats* stats_out = nullptr);
+    SpecStats* stats_out = nullptr,
+    const std::vector<std::string>* vocab_tokens = nullptr);
 
 }  // namespace brolm::hf

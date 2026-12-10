@@ -233,7 +233,8 @@ static std::vector<int32_t> runDecode(HostLMModel& hm,
             };
             brolm::detail::TokenCallback cb;
             if (onToken) cb = [&onToken](int32_t id, const std::string&) { return onToken(id); };
-            return brolm::hf::generate_speculative(*hfm, prompt, eos_id, opts, dec, std::move(cb), cancel, effK);
+            return brolm::hf::generate_speculative(*hfm, prompt, eos_id, opts, dec, std::move(cb), cancel, effK,
+                                                   nullptr, pieces);
         }
     }
 

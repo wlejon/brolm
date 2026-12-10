@@ -593,7 +593,8 @@ std::vector<int32_t> generate_speculative(
     brolm::detail::TokenCallback callback,
     const std::atomic<bool>* cancel,
     int draft_k_override,
-    SpecStats* stats_out) {
+    SpecStats* stats_out,
+    const std::vector<std::string>* vocab_tokens) {
     brolm::detail::ModelGateGuard<Model> gateGuard(model, 0);
     std::vector<int32_t> generated;
     SpecStats stats;
@@ -624,12 +625,17 @@ std::vector<int32_t> generate_speculative(
     auto get_token_str = [&](int32_t id) -> std::string {
         return decode_fn ? decode_fn(id) : std::string();
     };
+    std::vector<std::string> owned_vocab;
+    const std::vector<std::string>* vocab_ptr = vocab_tokens;
+    if (has_grammar && !vocab_ptr) {
+        owned_vocab.resize(static_cast<std::size_t>(vocab));
+        for (int i = 0; i < vocab; ++i) {
+            owned_vocab[static_cast<std::size_t>(i)] = get_token_str(static_cast<int32_t>(i));
+        }
+        vocab_ptr = &owned_vocab;
+    }
     auto mask_row = [&](Grammar& g, std::vector<float>& row) -> bool {
-        g.mask_logits(row.data(), vocab, [&](int id) -> std::string_view {
-            static thread_local std::string s;
-            s = get_token_str(static_cast<int32_t>(id));
-            return s;
-        }, grammar_eos);
+        g.mask_logits(row.data(), vocab, *vocab_ptr, grammar_eos);
         return brolm::detail::any_allowed(row.data(), vocab);
     };
 
@@ -700,6 +706,8 @@ std::vector<int32_t> generate_speculative(
     std::vector<int32_t> verify_batch;
     std::vector<uint8_t> raw_logits;
     std::uniform_real_distribution<double> u01(0.0, 1.0);
+    Grammar draft_grammar;
+    if (has_grammar) draft_grammar = grammar_state.clone();
 
     // 3. Speculative decode loop
     while (static_cast<int>(generated.size()) < opts.max_new_tokens) {
@@ -728,8 +736,7 @@ std::vector<int32_t> generate_speculative(
         draft_toks.clear();
         draft_q_short.clear();
 
-        Grammar draft_grammar;
-        if (has_grammar) draft_grammar = grammar_state.clone();
+        if (has_grammar) draft_grammar.sync_state_from(grammar_state);
         std::vector<int32_t> draft_ctx;
         if (has_penalties) draft_ctx = context;
 
