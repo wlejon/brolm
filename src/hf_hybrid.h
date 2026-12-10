@@ -138,6 +138,14 @@ struct HyState {
     // its group, the sparse step's selected count, then the ratio - 1 rows
     // from its unfinished group (clamped to the cache row)]
     bt::Tensor stage_f, stage_i;
+
+    // One-window speculative rollback checkpoint (populated on !last_only
+    // forwards with 1 <= L <= kSpecMaxL, replayed on truncate() with zero
+    // extra matmuls).
+    int spec_base_len = -1, spec_len = -1;
+    std::vector<int32_t> spec_ctx, spec_ids;
+    std::vector<bt::Tensor> snap_conv, snap_rec, snap_ple_conv;
+    std::vector<bt::Tensor> spec_lqkv32, spec_lab32, spec_pgn;
 };
 
 struct Hybrid {
@@ -167,16 +175,19 @@ struct Hybrid {
     void forward(HyState& s, const int32_t* ids, int L, bool last_only, bt::Tensor& logits,
                  bt::Tensor* hidden);
     void reset(HyState& s) const;
+    void truncate(HyState& s, int len) const;
+    void lookup_embeds(const int32_t* ids, int L, bt::Dtype out_dt, bt::Tensor& out) const;
 
 private:
     enum class Mode { Prefill, Step };
     void ensure_rope(int n);
+    void ensure_lrep(HyState& s, int L) const;
     // Host rows: the embedding rows of ids (L, H) and each PLE layer's
     // n-gram rows (L, ple_dim), appended to `out` FP32; advances s.ctx.
     void host_rows(HyState& s, const int32_t* ids, int L, std::vector<float>& out) const;
     void ngram_rows(const HyNgram& ng, const std::vector<int32_t>& hist, int L, float* out) const;
     // `in` holds [embedding rows (L, H) | each PLE layer's rows (L, ple_dim)] FP32.
-    void run(HyState& s, const bt::Tensor& in, int L, Mode mode);
+    void run(HyState& s, const bt::Tensor& in, int L, Mode mode, bool record_spec = false);
     void hyper_in(HyState& s, const HyLayer::Hc& hc, bool inject);
     void attention(HyState& s, const HyLayer& lw, std::size_t li, int L, Mode mode);
     // The QSA indexer of a full layer: appends the rows' keys, compresses the
@@ -185,10 +196,11 @@ private:
     void indexer(HyState& s, const HyLayer& lw, std::size_t li, int L, Mode mode, const bt::Tensor& ik);
     // Before a forward of L rows: the indexer's rotary tables (Prefill), s.sparse.
     void indexer_tables(HyState& s, int L, Mode mode);
-    void linear_attention(HyState& s, const HyLayer& lw, std::size_t li, int L);
+    void linear_attention(HyState& s, const HyLayer& lw, std::size_t li, int L, bool record_spec = false);
     void experts(HyState& s, const HyLayer& lw, int L);
-    void ple_layer(HyState& s, const HyPle& p, std::size_t pi, int L, const bt::Tensor& rows);
-    void step(HyState& s, const int32_t* tok, bt::Tensor& logits);
+    void ple_layer(HyState& s, const HyPle& p, std::size_t pi, int L, const bt::Tensor& rows,
+                   bool record_spec = false);
+    void step(HyState& s, const int32_t* tok, bt::Tensor& logits, bt::Tensor* hidden);
 };
 
 }  // namespace brolm::hf

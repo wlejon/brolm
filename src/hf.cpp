@@ -128,9 +128,7 @@ State Model::make_state(int max_seq_len, int beams) const {
 void Model::truncate(State& s, int len) const {
     if (len < 0 || len > s.impl_->cache_len) fail("truncate: len out of range");
     if (s.impl_->hy && len != s.impl_->cache_len) {
-        // Recurrent layers cannot roll back: only a reset to empty.
-        if (len != 0) fail("truncate: a hybrid model's state rolls back only to empty");
-        impl_->hy->reset(*s.impl_->hy);
+        impl_->hy->truncate(*s.impl_->hy, len);
     }
     s.impl_->cache_len = len;
 }
@@ -199,21 +197,21 @@ void Model::set_memory(State& s, const bt::Tensor& memory) const {
     S.mem_ptr = S.XK[0].data;
 }
 
-void Model::forward_last(State& s, const int32_t* ids, int L, bt::Tensor& logits) const {
+void Model::forward_last(State& s, const int32_t* ids, int L, bt::Tensor& logits, bt::Tensor* hidden) const {
     Impl& I = *impl_;
     State::Impl& S = *s.impl_;
     if (I.hy) {
-        I.hy->forward(*S.hy, ids, L, true, logits, nullptr);
+        I.hy->forward(*S.hy, ids, L, true, logits, hidden);
         S.cache_len = S.hy->len;
         return;
     }
     I.check_room(S, L);
-    if (L == 1 && S.beams == 1 && bt::graph_capture_available(I.dev)) {
+    if (L == 1 && S.beams == 1 && !hidden && bt::graph_capture_available(I.dev)) {
         I.step(S, ids, 1, logits);
         return;
     }
     I.embed_rows(S, ids, L, Impl::Mode::Prefill, S.cache_len);
-    I.prefill(S, L, true, logits, nullptr);
+    I.prefill(S, L, true, logits, hidden);
 }
 
 void Model::forward(State& s, const int32_t* ids, int L, bt::Tensor& logits, bt::Tensor* hidden) const {
@@ -261,6 +259,59 @@ void Model::embed_tokens(const int32_t* ids, int L, bt::Tensor& out) const {
     bt::embedding_lookup_forward(I.embed, static_cast<const int32_t*>(d.data), L, out);
 }
 
+bt::Device Model::device() const { return impl_->hy ? impl_->hy->dev : impl_->dev; }
+bt::Dtype Model::compute_dtype() const { return impl_->hy ? impl_->hy->dt : impl_->dt; }
+
+void Model::lookup_token_embeds(const int32_t* host_ids, int L, bt::Dtype out_dt, bt::Tensor& out) const {
+    const Impl& I = *impl_;
+    if (L <= 0) fail("lookup_token_embeds: L must be positive");
+    if (I.hy) {
+        I.hy->lookup_embeds(host_ids, L, out_dt, out);
+        return;
+    }
+    const bt::Tensor d = idx_tensor(host_ids, L, I.dev);
+    bt::Tensor tmp;
+    bt::embedding_lookup_forward(I.embed, static_cast<const int32_t*>(d.data), L, tmp);
+    if (tmp.dtype == out_dt) out = std::move(tmp);
+    else bt::cast(tmp, out, out_dt);
+}
+
+void Model::slice_lm_head(const int32_t* host_shortlist_ids, int V_short, bt::Dtype out_dt, bt::Tensor& out) const {
+    const Impl& I = *impl_;
+    if (V_short <= 0) fail("slice_lm_head: V_short must be positive");
+    const bt::Device dev = device();
+    const bt::Tensor& W = I.hy ? I.hy->lm_head : (I.lm_head.size() ? I.lm_head : I.embed);
+    if (W.rows <= 0 || W.cols <= 0) fail("slice_lm_head: model has no lm_head");
+    const bt::Tensor idx = idx_tensor(host_shortlist_ids, V_short, dev);
+    const bool is_quant = W.dtype == bt::Dtype::Q8_0 || W.dtype == bt::Dtype::Q4_K || W.dtype == bt::Dtype::Q6_K;
+    bt::Tensor dense;
+    if (is_quant) {
+        const int rb = (W.cols / bt::dtype_block_size(W.dtype)) * bt::dtype_block_bytes(W.dtype);
+        const bt::Tensor wv = bt::Tensor::view(dev, W.data, W.rows, rb / 2, bt::Dtype::FP16);
+        bt::Tensor g16;
+        bt::gather_rows(wv, idx, g16);
+        const bt::Tensor gq = bt::Tensor::view(dev, g16.data, V_short, W.cols, W.dtype);
+        if (out_dt == W.dtype) {
+            out = bt::Tensor::empty_on(dev, V_short, W.cols, W.dtype);
+            bt::Tensor ov = bt::Tensor::view(dev, out.data, V_short, rb / 2, bt::Dtype::FP16);
+            bt::copy_d2d(g16, 0, ov, 0, V_short * (rb / 2));
+            return;
+        }
+        if (W.dtype == bt::Dtype::Q8_0) bt::dequant_q8_0_to_fp16(gq, dense);
+        else if (W.dtype == bt::Dtype::Q4_K) bt::dequant_q4k_to_fp16(gq, dense);
+        else bt::dequant_q6k_to_fp16(gq, dense);
+    } else {
+        bt::gather_rows(W, idx, dense);
+    }
+    if (out_dt == bt::Dtype::Q4_K || out_dt == bt::Dtype::Q8_0) {
+        bt::quantize_gguf(dense, out_dt, out);
+    } else if (dense.dtype == out_dt) {
+        out = std::move(dense);
+    } else {
+        bt::cast(dense, out, out_dt);
+    }
+}
+
 // ── the model's own state ──
 
 State& Model::own() {
@@ -282,7 +333,9 @@ void Model::allocate_cache(int max_seq_len) {
 
 void Model::reset_cache() { if (own_) truncate(*own_, 0); }
 void Model::truncate_cache(int len) { truncate(own(), len); }
-void Model::forward_last(const int32_t* ids, int L, bt::Tensor& logits) { forward_last(own(), ids, L, logits); }
+void Model::forward_last(const int32_t* ids, int L, bt::Tensor& logits, bt::Tensor* hidden) {
+    forward_last(own(), ids, L, logits, hidden);
+}
 void Model::forward(const int32_t* ids, int L, bt::Tensor& logits, bt::Tensor* hidden) {
     forward(own(), ids, L, logits, hidden);
 }

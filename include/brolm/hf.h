@@ -182,7 +182,8 @@ public:
     void set_memory(State& s, const brotensor::Tensor& memory) const;
     // Rolls `s` back to `len` tokens (0 <= len <= s.len()).
     void truncate(State& s, int len) const;
-    void forward_last(State& s, const int32_t* ids, int L, brotensor::Tensor& logits) const;
+    void forward_last(State& s, const int32_t* ids, int L, brotensor::Tensor& logits,
+                      brotensor::Tensor* hidden = nullptr) const;
     void forward(State& s, const int32_t* ids, int L, brotensor::Tensor& logits,
                  brotensor::Tensor* hidden = nullptr) const;
     // `last_only`: `logits` := (1, vocab) for the last row (a prefill).
@@ -201,7 +202,9 @@ public:
     // appends at `len`, positions restarting there (speculative drafts).
     void truncate_cache(int len);
     // Appends L tokens and writes `logits` := (1, vocab) for the last one.
-    void forward_last(const int32_t* ids, int L, brotensor::Tensor& logits);
+    // `hidden`, when given, receives all (L, hidden) final hidden states.
+    void forward_last(const int32_t* ids, int L, brotensor::Tensor& logits,
+                      brotensor::Tensor* hidden = nullptr);
     // Appends L tokens and writes `logits` := (L, vocab). `hidden`, when
     // given, receives the (L, hidden) final hidden states (the lm_head input).
     void forward(const int32_t* ids, int L, brotensor::Tensor& logits, brotensor::Tensor* hidden = nullptr);
@@ -209,6 +212,16 @@ public:
     // `out` := (L, hidden). forward(ids) == forward_embeds(embed_tokens(ids)),
     // so a caller can splice other rows (image tokens) in between.
     void embed_tokens(const int32_t* ids, int L, brotensor::Tensor& out) const;
+    // Device-resident token embedding lookup supporting both dense and hybrid
+    // (host-mmap'd) checkpoints, converted to `out_dt` (FP16 / BF16 / FP32).
+    void lookup_token_embeds(const int32_t* host_ids, int L, brotensor::Dtype out_dt,
+                             brotensor::Tensor& out) const;
+    // Gathers `V_short` rows of `lm_head` (at `host_shortlist_ids`) into `out`
+    // at `out_dt` (FP32 / FP16 / BF16 / Q4_K / Q8_0), for speculative drafters.
+    void slice_lm_head(const int32_t* host_shortlist_ids, int V_short, brotensor::Dtype out_dt,
+                       brotensor::Tensor& out) const;
+    brotensor::Device device() const;
+    brotensor::Dtype compute_dtype() const;
     void forward_embeds(const brotensor::Tensor& embeds, int L, brotensor::Tensor& logits,
                         brotensor::Tensor* hidden = nullptr);
 
