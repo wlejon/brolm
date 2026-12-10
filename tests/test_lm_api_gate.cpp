@@ -372,6 +372,9 @@ void runAccessGateTests() {
         "  if (rx.model.shortlistSize !== 16 || rx.model.numLayers !== 1) return 'reflex meta mismatch';\n"
         "  const rgen = Array.from(rx.model.generate(p, { maxNewTokens: 8, stopOnEos: false, sampling: { temperature: 0 } }));\n"
         "  if (rgen.length !== 8) return 'reflex gen len=' + rgen.length;\n"
+        "  const rg = bro.lm.Grammar.regex('[a-z]{2,4}');\n"
+        "  const rgen2 = Array.from(rx.model.generate(p, { maxNewTokens: 4, stopOnEos: false, grammar: rg, sampling: { temperature: 0 } }));\n"
+        "  if (rgen2.length < 1 || typeof rx.model.lastMargin !== 'number' || !(rx.model.lastMargin >= 0) || !(rx.model.lastMinMargin >= 0)) return 'reflex margin failed';\n"
         "  if (!(rx.model.benchStepMs(4) >= 0)) return 'reflex benchStepMs failed';\n"
         "  return 'ok';\n"
         "})()");

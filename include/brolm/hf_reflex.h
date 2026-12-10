@@ -112,6 +112,10 @@ public:
     // Isolated VulkanGraph step latency (ms/token).
     double bench_step_ms(int steps = 128) const;
 
+    // Mean & minimum top1-top2 logit margin (nats) across multi-option choice steps of last generate().
+    double last_mean_margin() const { return last_mean_margin_; }
+    double last_min_margin() const { return last_min_margin_; }
+
     std::atomic<bool> busy{false};
 
 private:
@@ -136,6 +140,8 @@ private:
     mutable std::vector<float> inv_freq_;
     mutable brotensor::Tensor cos_all_, sin_all_;
     mutable int rope_cap_ = 0;
+    mutable double last_mean_margin_ = 0.0;
+    mutable double last_min_margin_ = 0.0;
 };
 
 }  // namespace brolm::hf

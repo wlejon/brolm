@@ -497,12 +497,28 @@ std::vector<int32_t> ReflexModel::generate(
     ReflexState rs;
     reset(rs, static_cast<int>(prompt_ids.size()) + opts.max_new_tokens + 4);
     std::vector<float> logits_s;
+    double margin_sum = 0.0;
+    double margin_min = std::numeric_limits<double>::infinity();
+    int margin_cnt = 0;
 
     auto pick_token = [&](int32_t arg_sidx) -> int32_t {
         if (fast_greedy) return shortlist_ids_[static_cast<std::size_t>(arg_sidx)];
         if (has_grammar) {
             g_state.mask_logits(logits_s.data(), V_short, *sl_pieces, short_eos);
             if (!brolm::detail::any_allowed(logits_s.data(), V_short)) return -1;
+        }
+        float b1 = -std::numeric_limits<float>::infinity();
+        float b2 = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < V_short; ++i) {
+            const float v = logits_s[static_cast<std::size_t>(i)];
+            if (v > b1) { b2 = b1; b1 = v; }
+            else if (v > b2) { b2 = v; }
+        }
+        if (std::isfinite(b1) && b2 > -1e20f) {
+            const double m = static_cast<double>(b1 - b2);
+            margin_sum += m;
+            if (m < margin_min) margin_min = m;
+            ++margin_cnt;
         }
         const int sidx = sample_token(logits_s.data(), V_short, sp, rng);
         return shortlist_ids_[static_cast<std::size_t>(sidx)];
@@ -525,6 +541,8 @@ std::vector<int32_t> ReflexModel::generate(
         if (t + 1 >= opts.max_new_tokens) break;
         step(rs, tok, fast_greedy, sidx, fast_greedy ? nullptr : &logits_s);
     }
+    last_mean_margin_ = margin_cnt > 0 ? (margin_sum / static_cast<double>(margin_cnt)) : 0.0;
+    last_min_margin_ = margin_cnt > 0 ? margin_min : 0.0;
     return out;
 }
 

@@ -65,6 +65,14 @@ static void decorateReflexModel(ObjectBuilder& b) {
         auto* w = hostReflexOf(self);
         return ev::fromDouble(w ? w->defaultEos : -1);
     });
+    b.accessor("lastMargin", [](Value self, std::span<const Value>) {
+        auto* w = hostReflexOf(self);
+        return ev::fromDouble(w && w->model ? w->model->last_mean_margin() : 0.0);
+    });
+    b.accessor("lastMinMargin", [](Value self, std::span<const Value>) {
+        auto* w = hostReflexOf(self);
+        return ev::fromDouble(w && w->model ? w->model->last_min_margin() : 0.0);
+    });
 
     b.def("generate", 1, [](Value self, std::span<const Value> a) -> Value {
         auto* w = hostReflexOf(self);
