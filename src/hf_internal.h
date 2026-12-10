@@ -6,6 +6,7 @@
 // (hf_forward.cpp). Not installed.
 
 #include "brolm/hf.h"
+#include "brolm/hf_draft.h"
 
 #include "brolm/detail/compute.h"
 #include "brolm/detail/device.h"
@@ -280,6 +281,9 @@ struct Model::Impl {
     Norm embed_norm, final_norm;
     std::vector<impl::LayerW> layers;
     std::shared_ptr<Hybrid> hy;  // a hybrid stack runs instead of `layers`
+    std::shared_ptr<DraftModel> draft;
+    int draft_k = 4;
+    SpecStats last_spec_stats;
     float q_scale = 1.0f;  // a query scale left to run time (its weights are quantized)
 
     // rope tables over positions [0, rope_cap): (cap, head_dim / 2) FP32.

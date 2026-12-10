@@ -176,6 +176,7 @@ struct Hybrid {
                  bt::Tensor* hidden);
     void reset(HyState& s) const;
     void truncate(HyState& s, int len) const;
+    void copy_embeds_f32(const int32_t* ids, int L, float* out) const;
     void lookup_embeds(const int32_t* ids, int L, bt::Dtype out_dt, bt::Tensor& out) const;
 
 private:

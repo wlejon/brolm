@@ -67,6 +67,7 @@ std::unique_ptr<Model> Model::load(const std::string& path_s, const LoadOptions&
     std::unique_ptr<Model> m(new Model());
     m->impl_->build(cfg, t, opts, m->config_);
     if (m->impl_->hy) m->impl_->hy->files = std::move(t.st_owned);  // its host tables point into them
+    if (!opts.draft_path.empty()) m->load_draft(opts.draft_path, opts.draft_k);
     return m;
 }
 
@@ -79,6 +80,7 @@ std::unique_ptr<Model> Model::load(const std::vector<const st::File*>& shards, c
     alias_gamma_beta(t);
     std::unique_ptr<Model> m(new Model());
     m->impl_->build(parse_config(config_json), t, opts, m->config_);
+    if (!opts.draft_path.empty()) m->load_draft(opts.draft_path, opts.draft_k);
     return m;
 }
 
@@ -90,6 +92,7 @@ std::unique_ptr<Model> Model::load(const std::vector<const gg::File*>& shards, c
     for (const gg::File* f : shards) add_gguf(t, *f);
     std::unique_ptr<Model> m(new Model());
     m->impl_->build(parse_config(gguf_config(*shards[0], t.gguf_arch)), t, opts, m->config_);
+    if (!opts.draft_path.empty()) m->load_draft(opts.draft_path, opts.draft_k);
     return m;
 }
 
@@ -275,6 +278,25 @@ void Model::lookup_token_embeds(const int32_t* host_ids, int L, bt::Dtype out_dt
     if (tmp.dtype == out_dt) out = std::move(tmp);
     else bt::cast(tmp, out, out_dt);
 }
+
+bool Model::copy_token_embeds_f32(const int32_t* host_ids, int L, float* out_f32) const {
+    const Impl& I = *impl_;
+    if (!I.hy || L <= 0) return false;
+    I.hy->copy_embeds_f32(host_ids, L, out_f32);
+    return true;
+}
+
+void Model::load_draft(const std::string& dir, int draft_k) {
+    impl_->draft = DraftModel::load(dir, *this);
+    impl_->draft_k = std::max(0, draft_k);
+}
+
+bool Model::has_draft() const { return impl_->draft != nullptr; }
+int Model::draft_k() const { return impl_->draft_k; }
+void Model::set_draft_k(int k) { impl_->draft_k = std::max(0, k); }
+const DraftModel* Model::draft_model() const { return impl_->draft.get(); }
+SpecStats Model::last_spec_stats() const { return impl_->last_spec_stats; }
+void Model::set_last_spec_stats(const SpecStats& s) { impl_->last_spec_stats = s; }
 
 void Model::slice_lm_head(const int32_t* host_shortlist_ids, int V_short, bt::Dtype out_dt, bt::Tensor& out) const {
     const Impl& I = *impl_;

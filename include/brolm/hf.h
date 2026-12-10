@@ -55,6 +55,9 @@ namespace brotensor::gguf { class File; }
 
 namespace brolm::hf {
 
+class DraftModel;
+struct SpecStats;
+
 enum class NormKind { RMS, Layer };
 enum class Placement {
     Pre,        // x + f(norm(x))                       (LLaMA)
@@ -122,6 +125,9 @@ struct LoadOptions {
     std::vector<std::string> skip_prefixes;
     // Of an encoder-decoder checkpoint: "encoder" or "decoder" (the default).
     std::string stack;
+    // Optional EAGLE-PLE speculative draft checkpoint directory & draft horizon K.
+    std::string draft_path;
+    int draft_k = 4;
 };
 
 class Model;
@@ -216,12 +222,24 @@ public:
     // (host-mmap'd) checkpoints, converted to `out_dt` (FP16 / BF16 / FP32).
     void lookup_token_embeds(const int32_t* host_ids, int L, brotensor::Dtype out_dt,
                              brotensor::Tensor& out) const;
+    // Fast host-side FP32 copy for host-mmap'd embedding tables (returns false
+    // if embeddings live on device, so caller can fall back to lookup_token_embeds).
+    bool copy_token_embeds_f32(const int32_t* host_ids, int L, float* out_f32) const;
     // Gathers `V_short` rows of `lm_head` (at `host_shortlist_ids`) into `out`
     // at `out_dt` (FP32 / FP16 / BF16 / Q4_K / Q8_0), for speculative drafters.
     void slice_lm_head(const int32_t* host_shortlist_ids, int V_short, brotensor::Dtype out_dt,
                        brotensor::Tensor& out) const;
     brotensor::Device device() const;
     brotensor::Dtype compute_dtype() const;
+
+    // ── speculative drafting (optional EAGLE-PLE micro-drafter) ──
+    void load_draft(const std::string& dir, int draft_k = 4);
+    bool has_draft() const;
+    int draft_k() const;
+    void set_draft_k(int k);
+    const DraftModel* draft_model() const;
+    SpecStats last_spec_stats() const;
+    void set_last_spec_stats(const SpecStats& s);
     void forward_embeds(const brotensor::Tensor& embeds, int L, brotensor::Tensor& logits,
                         brotensor::Tensor* hidden = nullptr);
 

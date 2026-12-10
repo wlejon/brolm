@@ -12,6 +12,7 @@
 //       Final hidden states (L x hidden, FP32).
 
 #include "brolm/hf.h"
+#include "brolm/hf_draft.h"
 #include "brolm/detail/generate.h"
 
 #include "brotensor/ops.h"
@@ -61,7 +62,8 @@ int run(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr,
                      "usage: brolm_hf describe|generate|bench|encode <dir> [--ids a,b,c] [--new N] "
-                     "[--prompt N] [--reps R] [--out file] [--bidirectional] [--bf16]\n");
+                     "[--prompt N] [--reps R] [--out file] [--bidirectional] [--bf16] "
+                     "[--draft <dir>] [--draft-k K]\n");
         return 2;
     }
     const std::string cmd = argv[1];
@@ -89,6 +91,8 @@ int run(int argc, char** argv) {
         else if (a == "--out") out = next();
         else if (a == "--bidirectional") opts.bidirectional = true;
         else if (a == "--bf16") opts.bf16 = true;
+        else if (a == "--draft") opts.draft_path = next();
+        else if (a == "--draft-k") opts.draft_k = std::stoi(next());
         else throw std::runtime_error("unknown option " + a);
     }
 
@@ -127,7 +131,17 @@ int run(int argc, char** argv) {
         const double ms = ms_since(t0);
         std::printf("generated:");
         for (int32_t id : got) std::printf(" %d", id);
-        std::printf("\n%.1f ms (%.2f ms/token)\n", ms, ms / static_cast<double>(got.size()));
+        std::printf("\n%.1f ms (%.2f ms/token, %.2f tok/s)\n", ms,
+                    got.empty() ? 0.0 : ms / static_cast<double>(got.size()),
+                    ms > 0.0 ? static_cast<double>(got.size()) * 1000.0 / ms : 0.0);
+        if (model->has_draft() && model->draft_k() > 0) {
+            const auto st = model->last_spec_stats();
+            std::printf("spec: K=%d steps=%lld drafted=%lld accepted=%lld (accept=%.1f%%, avg_tok/step=%.2f) "
+                        "draft=%.1f ms verify=%.1f ms\n",
+                        model->draft_k(), static_cast<long long>(st.verify_steps),
+                        static_cast<long long>(st.drafted), static_cast<long long>(st.accepted),
+                        st.acceptance_rate() * 100.0, st.mean_tokens_per_step(), st.draft_ms, st.verify_ms);
+        }
         return 0;
     }
 
@@ -145,6 +159,29 @@ int run(int argc, char** argv) {
                 if (r > 0) best = std::min(best, ms_since(t0));
             }
             std::printf("encode %d tokens: %.2f ms\n", prompt, best);
+            return 0;
+        }
+        if (model->has_draft() && model->draft_k() > 0) {
+            const double d_ms = model->draft_model()->bench_step_ms(*model, 100);
+            std::printf("draft isolated step: %.3f ms/token (%.1f tok/s)\n", d_ms, 1000.0 / std::max(d_ms, 1e-6));
+            brolm::detail::GenerateOptions g;
+            g.max_new_tokens = new_tokens;
+            g.stop_on_eos = false;
+            g.sampling.temperature = 0.0f;
+            double best_spec = 1e30;
+            brolm::hf::SpecStats best_st;
+            for (int r = 0; r < reps + 1; ++r) {
+                t0 = clk::now();
+                const auto got = brolm::detail::generate(*model, ids, -1, g);
+                const double ms = ms_since(t0);
+                if (r > 0 && !got.empty() && ms / static_cast<double>(got.size()) < best_spec) {
+                    best_spec = ms / static_cast<double>(got.size());
+                    best_st = model->last_spec_stats();
+                }
+            }
+            std::printf("speculative (K=%d) %d tokens: %.3f ms/token (%.2f tok/s), accept=%.1f%%, avg=%.2f tok/step\n",
+                        model->draft_k(), new_tokens, best_spec, 1000.0 / std::max(best_spec, 1e-6),
+                        best_st.acceptance_rate() * 100.0, best_st.mean_tokens_per_step());
             return 0;
         }
         double best_pre = 1e30, best_dec = 1e30;

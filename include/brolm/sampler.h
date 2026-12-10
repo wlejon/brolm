@@ -56,6 +56,15 @@ void apply_dry_penalty(float* logits, int vocab,
 // Tokens with probability < min_p * max_probability have their probability set to 0.
 void apply_min_p(std::vector<float>& probs, float min_p);
 
+// Compute the normalized sampling probability distribution over `vocab`
+// after applying penalties, temperature, Min-P, Top-K, and Top-P filtering.
+// For greedy (temperature <= 0 or top_k == 1), returns a 1-hot vector on argmax.
+std::vector<float> compute_sampling_probs(const float* logits, int vocab,
+                                          const SamplingParams& p,
+                                          const int32_t* context = nullptr,
+                                          int context_len = 0,
+                                          const std::vector<std::string>* vocab_tokens = nullptr);
+
 // Draw one token id from raw `logits` (length `vocab`).
 // Applies context penalties (frequency, presence, repetition, DRY) if `context` is non-null.
 // Then scales by temperature, softmaxes, and applies Min-P, Top-K, and Top-P filtering.

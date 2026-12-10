@@ -55,14 +55,13 @@ void Hybrid::ngram_rows(const HyNgram& ng, const std::vector<int32_t>& hist, int
     }
 }
 
-void Hybrid::lookup_embeds(const int32_t* ids, int L, bt::Dtype out_dt, bt::Tensor& out) const {
+void Hybrid::copy_embeds_f32(const int32_t* ids, int L, float* out) const {
     const int H = a.H;
-    std::vector<float> buf(static_cast<std::size_t>(L) * H);
     const st::TensorView& ev = *embed;
     for (int t = 0; t < L; ++t) {
         const int32_t id = ids[t];
         if (id < 0 || id >= a.vocab) fail("hybrid: token id " + std::to_string(id) + " is outside the vocabulary");
-        float* dst = buf.data() + static_cast<std::size_t>(t) * H;
+        float* dst = out + static_cast<std::size_t>(t) * H;
         const std::size_t off = static_cast<std::size_t>(id) * H;
         if (ev.dtype == st::Dtype::F32) {
             std::memcpy(dst, ev.data + off * 4, static_cast<std::size_t>(H) * 4);
@@ -74,6 +73,12 @@ void Hybrid::lookup_embeds(const int32_t* ids, int L, bt::Dtype out_dt, bt::Tens
                 for (int d = 0; d < H; ++d) dst[d] = bt::fp16_bits_to_fp32(src[d]);
         }
     }
+}
+
+void Hybrid::lookup_embeds(const int32_t* ids, int L, bt::Dtype out_dt, bt::Tensor& out) const {
+    const int H = a.H;
+    std::vector<float> buf(static_cast<std::size_t>(L) * H);
+    copy_embeds_f32(ids, L, buf.data());
     bt::Tensor f = bt::Tensor::from_host_on(dev, buf.data(), L, H);
     if (out_dt == bt::Dtype::FP32) out = std::move(f);
     else bt::cast(f, out, out_dt);

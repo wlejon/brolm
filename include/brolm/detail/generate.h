@@ -55,6 +55,21 @@ struct GenerateOptions {
     TokenCallback  on_token       = nullptr;  // optional token callback (returns false to stop)
 };
 
+}  // namespace brolm::detail
+
+namespace brolm::hf {
+class Model;
+std::vector<int32_t> generate_speculative_dispatch(
+    Model& model,
+    const std::vector<int32_t>& prompt_ids,
+    int eos_id,
+    const brolm::detail::GenerateOptions& opts,
+    const std::function<std::string(int32_t)>& decode_fn,
+    brolm::detail::TokenCallback callback);
+}  // namespace brolm::hf
+
+namespace brolm::detail {
+
 // Single-owner gate for a decode call. The loop below drives the model's
 // KV-cache in place, so two overlapping calls on one model would interleave
 // writes into the same cache. Models that expose a `busy` flag claim it for the
@@ -103,6 +118,18 @@ std::vector<int32_t> generate(Model& model,
                               const GenerateOptions& opts,
                               TokenDecoder&& decode_fn,
                               TokenCallback callback = nullptr) {
+    if constexpr (std::is_same_v<std::decay_t<Model>, brolm::hf::Model>) {
+        if (model.has_draft() && model.draft_k() > 0) {
+            std::function<std::string(int32_t)> dec = [&](int32_t id) -> std::string {
+                if constexpr (std::is_invocable_r_v<std::string, TokenDecoder, int32_t>) {
+                    return decode_fn(id);
+                } else {
+                    return "";
+                }
+            };
+            return brolm::hf::generate_speculative_dispatch(model, prompt_ids, eos_id, opts, dec, std::move(callback));
+        }
+    }
     ModelGateGuard<Model> gateGuard(model, 0);
     std::vector<int32_t> generated;
 

@@ -2,6 +2,9 @@
 // forward_last(..., &hidden), lookup_token_embeds, and slice_lm_head.
 
 #include "brolm/hf.h"
+#include "brolm/hf_draft.h"
+#include "brolm/detail/generate.h"
+#include "brolm/grammar.h"
 
 #include "brotensor/ops.h"
 #include "brotensor/runtime.h"
@@ -68,6 +71,20 @@ struct BufStore {
         i64s.push_back(std::move(vals));
         entries.push_back({name, st::Dtype::I64, {static_cast<int64_t>(i64s.back().size())}, i64s.back().data(),
                            i64s.back().size() * 8});
+    }
+    std::vector<std::vector<int32_t>> i32s;
+    void add_i32(const std::string& name, std::vector<int32_t> vals) {
+        i32s.push_back(std::move(vals));
+        entries.push_back({name, st::Dtype::I32, {static_cast<int64_t>(i32s.back().size())}, i32s.back().data(),
+                           i32s.back().size() * 4});
+    }
+    std::vector<std::vector<uint16_t>> f16s;
+    void add_f16(const std::string& name, std::vector<int64_t> shape, Rng& rng, float scale = 0.04f) {
+        int64_t n = 1;
+        for (int64_t d : shape) n *= d;
+        f16s.emplace_back(static_cast<std::size_t>(n));
+        for (uint16_t& v : f16s.back()) v = bt::fp32_to_fp16_bits(rng.f(scale));
+        entries.push_back({name, st::Dtype::F16, std::move(shape), f16s.back().data(), f16s.back().size() * 2});
     }
 };
 
@@ -286,11 +303,267 @@ void test_hybrid_truncate_and_helpers() {
     std::printf("PASS test_hybrid_truncate_and_helpers\n");
 }
 
+void write_synthetic_draft(const fs::path& dir, const brolm::hf::DraftConfig& cfg,
+                           const std::vector<int32_t>& shortlist, uint64_t seed, bool use_fp16 = false) {
+    fs::create_directories(dir);
+    {
+        std::ofstream f(dir / "config.json");
+        f << cfg.to_json();
+    }
+    Rng rng;
+    rng.s = seed;
+    BufStore bs;
+    bs.f32s.reserve(64);
+    bs.f16s.reserve(64);
+    bs.i32s.reserve(4);
+    auto add_w = [&](const std::string& name, std::vector<int64_t> shape, float scale = 0.04f) {
+        if (use_fp16) bs.add_f16(name, std::move(shape), rng, scale);
+        else bs.add_f32(name, std::move(shape), rng, scale);
+    };
+    bs.add_i32("shortlist_ids", shortlist);
+    if (cfg.ple_buckets > 0) add_w("ple_table.weight", {cfg.ple_buckets, cfg.hidden}, 0.02f);
+    bs.add_f32_const("g_h", {cfg.teacher_hidden}, 1.0f);
+    bs.add_f32_const("g_e", {cfg.teacher_hidden}, 1.0f);
+    add_w("w_he.weight", {cfg.hidden, 2 * cfg.teacher_hidden}, 0.04f);
+    for (int l = 0; l < cfg.layers; ++l) {
+        const std::string pre = "layers." + std::to_string(l) + ".";
+        bs.add_f32_const(pre + "ln1_g", {cfg.hidden}, 1.0f);
+        add_w(pre + "w_qkv.weight", {3 * cfg.hidden, cfg.hidden}, 0.04f);
+        add_w(pre + "w_o.weight", {cfg.hidden, cfg.hidden}, 0.04f);
+        bs.add_f32_const(pre + "ln2_g", {cfg.hidden}, 1.0f);
+        add_w(pre + "w_gate_up.weight", {2 * cfg.intermediate, cfg.hidden}, 0.04f);
+        add_w(pre + "w_down.weight", {cfg.hidden, cfg.intermediate}, 0.04f);
+    }
+    bs.add_f32_const("final_g", {cfg.hidden}, 1.0f);
+    add_w("w_out.weight", {cfg.teacher_hidden, cfg.hidden}, 0.02f);
+    st::write_file((dir / "model.safetensors").string(), bs.entries);
+}
+
+void test_speculative_equivalence() {
+    const fs::path hdir = fs::temp_directory_path() / "brolm_test_spec_hybrid";
+    const fs::path ddir = fs::temp_directory_path() / "brolm_test_spec_draft";
+    fs::remove_all(hdir);
+    fs::remove_all(ddir);
+    write_tiny_hybrid(hdir);
+
+    brolm::hf::DraftConfig dc;
+    dc.teacher_hidden = 64;
+    dc.hidden = 32;
+    dc.intermediate = 64;
+    dc.layers = 2;
+    dc.heads = 2;
+    dc.head_dim = 16;
+    dc.ple_buckets = 64;
+    dc.shortlist_size = 64;
+    dc.vocab_size = 128;
+    dc.eos_token_id = 1;
+    std::vector<int32_t> sl(64);
+    for (int i = 0; i < 64; ++i) sl[static_cast<std::size_t>(i)] = i * 2;  // even token ids
+    write_synthetic_draft(ddir, dc, sl, 0xabcdef123456ULL);
+
+    brolm::hf::LoadOptions lopts;
+    lopts.draft_path = ddir.string();
+    lopts.draft_k = 4;
+    auto m = brolm::hf::Model::load(hdir.string(), lopts);
+    CHECK(m->has_draft());
+    CHECK(m->draft_k() == 4);
+
+    // 1. Greedy equivalence across prompt lengths (Lp=1 and Lp=13) and K=1,2,4,5
+    for (const std::vector<int32_t>& prompt :
+         {std::vector<int32_t>{7}, std::vector<int32_t>{5, 12, 37, 2, 99, 17, 44, 63, 8, 71, 22, 3, 19}}) {
+        brolm::detail::GenerateOptions g;
+        g.max_new_tokens = 24;
+        g.stop_on_eos = false;
+        g.sampling.temperature = 0.0f;
+
+        m->set_draft_k(0);
+        const auto ref = brolm::detail::generate(*m, prompt, -1, g);
+        CHECK(ref.size() == 24);
+
+        for (int k : {1, 2, 4, 5}) {
+            m->set_draft_k(k);
+            const auto got = brolm::detail::generate(*m, prompt, -1, g);
+            CHECK(got == ref);
+            CHECK(m->last_spec_stats().verify_steps > 0);
+        }
+    }
+
+    // 2. Greedy equivalence WITH repetition + DRY penalties
+    {
+        const std::vector<int32_t> prompt = {5, 12, 37, 2, 99};
+        brolm::detail::GenerateOptions g;
+        g.max_new_tokens = 20;
+        g.stop_on_eos = false;
+        g.sampling.temperature = 0.0f;
+        g.sampling.repetition_penalty = 1.25f;
+        g.sampling.frequency_penalty = 0.2f;
+        g.sampling.presence_penalty = 0.1f;
+        g.sampling.dry_multiplier = 0.5f;
+
+        m->set_draft_k(0);
+        const auto ref = brolm::detail::generate(*m, prompt, -1, g);
+        m->set_draft_k(4);
+        const auto got = brolm::detail::generate(*m, prompt, -1, g);
+        CHECK(got == ref);
+    }
+
+    // 3. Greedy equivalence WITH Grammar (including K_act == 0 when grammar only allows odd IDs!)
+    {
+        // Map even IDs -> "a", odd IDs -> "b"
+        auto decode_fn = [](int32_t id) -> std::string { return (id % 2 == 0) ? "a" : "b"; };
+        const std::vector<int32_t> prompt = {5, 12, 37};
+
+        // Grammar A: allows "a" or "b" ("a"+ "b"+)
+        brolm::Grammar g_ab = brolm::Grammar::bnf(R"(root ::= "a" "b" "a" "b" "a" "b")");
+        // Grammar B: ONLY allows "b" (odd IDs — completely disjoint from even shortlist -> tests K_act == 0!)
+        brolm::Grammar g_odd = brolm::Grammar::bnf(R"(root ::= "b" "b" "b" "b" "b" "b")");
+
+        for (const brolm::Grammar* gr : {&g_ab, &g_odd}) {
+            brolm::detail::GenerateOptions g;
+            g.max_new_tokens = 10;
+            g.stop_on_eos = true;
+            g.sampling.temperature = 0.0f;
+            g.grammar = gr;
+
+            m->set_draft_k(0);
+            const auto ref = brolm::detail::generate(*m, prompt, 1, g, decode_fn);
+            m->set_draft_k(4);
+            const auto got = brolm::detail::generate(*m, prompt, 1, g, decode_fn);
+            CHECK(got == ref);
+            CHECK(got.size() == 6);
+        }
+    }
+
+    // 4. Streaming callback early stop + EOS stop equivalence
+    {
+        const std::vector<int32_t> prompt = {5, 12, 37, 2};
+        brolm::detail::GenerateOptions g;
+        g.max_new_tokens = 20;
+        g.stop_on_eos = false;
+        g.sampling.temperature = 0.0f;
+
+        std::vector<int32_t> cb_ref, cb_spec;
+        m->set_draft_k(0);
+        const auto ref = brolm::detail::generate(*m, prompt, -1, g, brolm::detail::TokenCallback([&](int32_t id, const std::string&) {
+            cb_ref.push_back(id);
+            return cb_ref.size() < 7;
+        }));
+        m->set_draft_k(4);
+        const auto got = brolm::detail::generate(*m, prompt, -1, g, brolm::detail::TokenCallback([&](int32_t id, const std::string&) {
+            cb_spec.push_back(id);
+            return cb_spec.size() < 7;
+        }));
+        CHECK(ref.size() == 7);
+        CHECK(got == ref);
+        CHECK(cb_spec == cb_ref);
+    }
+
+    // 5. Stochastic sampling + cancel flag smoke test
+    {
+        const std::vector<int32_t> prompt = {5, 12, 37, 2, 99};
+        brolm::detail::GenerateOptions g;
+        g.max_new_tokens = 18;
+        g.stop_on_eos = false;
+        g.sampling.temperature = 0.8f;
+        g.sampling.top_p = 0.9f;
+        g.sampling.top_k = 20;
+        g.sampling.seed = 42;
+        m->set_draft_k(4);
+        brolm::hf::SpecStats st;
+        const auto got = brolm::hf::generate_speculative(*m, prompt, -1, g, nullptr, nullptr, nullptr, 4, &st);
+        CHECK(got.size() == 18);
+        CHECK(st.verify_steps > 0);
+        for (int32_t id : got) CHECK(id >= 0 && id < 128);
+    }
+
+    fs::remove_all(hdir);
+    fs::remove_all(ddir);
+    std::printf("PASS test_speculative_equivalence\n");
+}
+
+void test_qwen4_scale_draft_latency() {
+    if (!bt::default_device().is_gpu()) {
+        std::printf("SKIP test_qwen4_scale_draft_latency (no GPU)\n");
+        return;
+    }
+    const fs::path tdir = fs::temp_directory_path() / "brolm_test_q4_teacher";
+    const fs::path ddir = fs::temp_directory_path() / "brolm_test_q4_draft";
+    fs::remove_all(tdir);
+    fs::remove_all(ddir);
+    fs::create_directories(tdir);
+
+    // Minimal 1-layer dense LLaMA-style teacher at Qwen4 H=2048, V=16384 (tied lm_head)
+    constexpr int H = 2048, V = 16384, I = 256, n_q = 32, n_kv = 8, hd = 64;
+    {
+        std::ofstream cfg(tdir / "config.json");
+        cfg << R"({
+  "model_type": "llama",
+  "hidden_size": 2048,
+  "intermediate_size": 256,
+  "num_hidden_layers": 1,
+  "num_attention_heads": 32,
+  "num_key_value_heads": 8,
+  "vocab_size": 16384,
+  "rms_norm_eps": 1e-6,
+  "rope_theta": 10000.0,
+  "tie_word_embeddings": true
+})";
+    }
+    {
+        Rng rng;
+        BufStore bs;
+        bs.f16s.reserve(16);
+        bs.f32s.reserve(8);
+        bs.add_f16("model.embed_tokens.weight", {V, H}, rng, 0.02f);
+        bs.add_f32_const("model.layers.0.input_layernorm.weight", {H}, 1.0f);
+        bs.add_f16("model.layers.0.self_attn.q_proj.weight", {n_q * hd, H}, rng, 0.02f);
+        bs.add_f16("model.layers.0.self_attn.k_proj.weight", {n_kv * hd, H}, rng, 0.02f);
+        bs.add_f16("model.layers.0.self_attn.v_proj.weight", {n_kv * hd, H}, rng, 0.02f);
+        bs.add_f16("model.layers.0.self_attn.o_proj.weight", {H, n_q * hd}, rng, 0.02f);
+        bs.add_f32_const("model.layers.0.post_attention_layernorm.weight", {H}, 1.0f);
+        bs.add_f16("model.layers.0.mlp.gate_proj.weight", {I, H}, rng, 0.02f);
+        bs.add_f16("model.layers.0.mlp.up_proj.weight", {I, H}, rng, 0.02f);
+        bs.add_f16("model.layers.0.mlp.down_proj.weight", {H, I}, rng, 0.02f);
+        bs.add_f32_const("model.norm.weight", {H}, 1.0f);
+        st::write_file((tdir / "model.safetensors").string(), bs.entries);
+    }
+
+    brolm::hf::DraftConfig dc;
+    dc.teacher_hidden = H;
+    dc.hidden = 512;
+    dc.intermediate = 1536;
+    dc.layers = 2;
+    dc.heads = 8;
+    dc.head_dim = 64;
+    dc.ple_buckets = 32768;
+    dc.shortlist_size = 16384;
+    dc.vocab_size = V;
+    dc.eos_token_id = 1;
+    std::vector<int32_t> sl(V);
+    for (int i = 0; i < V; ++i) sl[static_cast<std::size_t>(i)] = i;
+    write_synthetic_draft(ddir, dc, sl, 0x99887766ULL, /*use_fp16=*/true);
+
+    brolm::hf::LoadOptions lopts;
+    lopts.draft_path = ddir.string();
+    lopts.draft_k = 4;
+    auto m = brolm::hf::Model::load(tdir.string(), lopts);
+    const double ms = m->draft_model()->bench_step_ms(*m, 200);
+    std::printf("  [Qwen4-scale DraftModel H=2048 D=512 L=2 V_short=16384 Q4_K] %.3f ms/token (%.0f tok/s)\n",
+                ms, 1000.0 / ms);
+    CHECK(ms < 1.0);
+
+    fs::remove_all(tdir);
+    fs::remove_all(ddir);
+    std::printf("PASS test_qwen4_scale_draft_latency\n");
+}
+
 }  // namespace
 
 int main() {
     bt::init();
     test_hybrid_truncate_and_helpers();
+    test_speculative_equivalence();
+    test_qwen4_scale_draft_latency();
     if (g_fails > 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_fails);
         return 1;
