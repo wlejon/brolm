@@ -49,6 +49,7 @@ struct DraftConfig {
     int shared_inter = 512;
     int distilled_inter = 2048;
     int step2_rank = 256;
+    float logit_scale = 1.0f;  // calibrated shortlist logit scale for stochastic (!greedy) sampling
 
     static DraftConfig from_json(const std::string& json_text);
     std::string to_json() const;

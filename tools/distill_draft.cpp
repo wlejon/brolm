@@ -1,6 +1,7 @@
 // brolm_distill_draft — CLI driver for Qwen4-MTP micro-drafter distillation.
 
 #include "distill_draft_mtp.h"
+#include "distill_draft_spike2.h"
 
 using namespace distill_mtp;
 
@@ -23,10 +24,11 @@ int run(int argc, char** argv) {
     int seq_T = 256;
     int shortlist_size = 16384;
     int distilled_inter = 2048;
-    int step2_rank = 256;
+    int step2_rank = 384;
     int mlp_epochs = 16;
-    int s2_epochs = 12;
+    int s2_epochs = 14;
     bool check_mtp_only = false;
+    bool run_probe_2b = true;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -243,24 +245,24 @@ int run(int argc, char** argv) {
     std::vector<uint16_t> tr_xmhc(tr_rows * H), tr_yrout(tr_rows * H);
     std::vector<uint16_t> va_xmhc(va_rows * H), va_yrout(va_rows * H);
 
-    // Keep compact sequence cache for Stage-B Step-2 adapter + exact end-to-end val Top-1!
-    // Store s_h_teach in BF16 (exact FP32 exponent range!) for up to 200 train chunks (~840 MB) + all 32 val chunks!
+    // Keep compact sequence cache for Stage-B Step-2+ adapter + exact end-to-end val Top-1!
     const int n_s2_tr = std::min(n_tr, 200);
-    struct SeqRec {
-        std::vector<uint16_t> h_bf16;   // (L, SH) BF16
-        std::vector<uint16_t> e_f16;    // (L - 1, H) FP16
-        std::vector<uint16_t> xt_f16;   // (L - 1, H) FP16 (teacher post-mixer x[1..L-1])
-    };
-    std::vector<SeqRec> s2_tr_seqs(static_cast<std::size_t>(n_s2_tr));
-    std::vector<SeqRec> va_seqs(static_cast<std::size_t>(n_va));
+    std::vector<SeqCacheRec> s2_tr_seqs(static_cast<std::size_t>(n_s2_tr));
+    std::vector<SeqCacheRec> va_seqs(static_cast<std::size_t>(n_va));
+
+    // Also collect j=1 self-fed teacher MTP (x_mhc, y_routed) pairs on n_s2_tr chunks for joint Stage-A training!
+    const int T2_ext = seq_T - 1;
+    std::vector<uint16_t> s2_tr_xmhc(static_cast<std::size_t>(n_s2_tr) * T2_ext * H);
+    std::vector<uint16_t> s2_tr_yrout(static_cast<std::size_t>(n_s2_tr) * T2_ext * H);
 
     teacher->allocate_cache(L + 8);
     auto extract_all = [&](const std::string& name, const std::vector<std::vector<int32_t>>& chunks,
                            std::vector<uint16_t>& dst_x, std::vector<uint16_t>& dst_y,
-                           std::vector<SeqRec>& dst_seqs, int max_seqs) {
+                           std::vector<SeqCacheRec>& dst_seqs, int max_seqs) {
         const auto t0 = clk::now();
         double top1_256_sum = 0.0, top1_sh_sum = 0.0;
         bt::Tensor logits, h_st, e_cur, xm, yr, h_out, x_256, x_teach, h_bf16, h_sh_out, x_sh;
+        bt::Tensor xm2, yr2, h_out2, x_256_2;
         for (int ci = 0; ci < static_cast<int>(chunks.size()); ++ci) {
             teacher->set_capture_hyper_streams(true);
             teacher->reset_cache();
@@ -276,15 +278,23 @@ int run(int argc, char** argv) {
             yr.copy_to_host_raw(dst_y.data() + off, static_cast<std::size_t>(seq_T) * H * 2);
 
             if (ci < max_seqs) {
-                SeqRec& sr = dst_seqs[static_cast<std::size_t>(ci)];
+                SeqCacheRec& sr = dst_seqs[static_cast<std::size_t>(ci)];
                 bt::cast(h_st, h_bf16, bt::Dtype::BF16);
                 sr.h_bf16.resize(static_cast<std::size_t>(L) * mtp.SH);
                 h_bf16.copy_to_host_raw(sr.h_bf16.data(), sr.h_bf16.size() * 2);
                 sr.e_f16.resize(static_cast<std::size_t>(seq_T) * H);
                 e_cur.copy_to_host_raw(sr.e_f16.data(), sr.e_f16.size() * 2);
 
-                // Compute teacher's exact post-mixer x[1..L-1] (just 1 mixer call on h_st[1..L-1]!)
-                // Wait: teacher mixer != mtp mixer, so only run second forward on val chunks!
+                if (name == "train") {
+                    const bt::Tensor h_in2 = flat_view(h_out, 0, T2_ext, mtp.SH);
+                    const bt::Tensor e2 = flat_view(e_cur, H, T2_ext, H);
+                    mtp.forward_seq(h_in2, e2, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                    nullptr, &xm2, &yr2, h_out2, x_256_2);
+                    const std::size_t off2 = static_cast<std::size_t>(ci) * T2_ext * H;
+                    xm2.copy_to_host_raw(s2_tr_xmhc.data() + off2, static_cast<std::size_t>(T2_ext) * H * 2);
+                    yr2.copy_to_host_raw(s2_tr_yrout.data() + off2, static_cast<std::size_t>(T2_ext) * H * 2);
+                }
+
                 if (name == "val") {
                     teacher->set_capture_hyper_streams(false);
                     teacher->reset_cache();
@@ -334,10 +344,17 @@ int run(int argc, char** argv) {
     bt::Tensor db_2I = bt::Tensor::zeros_on(dev, 2 * distilled_inter, 1, bt::Dtype::FP32);
     bt::Tensor db_H = bt::Tensor::zeros_on(dev, H, 1, bt::Dtype::FP32);
 
+    // Append j=1 self-fed teacher MTP pairs into Stage-A training buffer for joint j=0 + j=1 MoE distillation!
+    tr_xmhc.insert(tr_xmhc.end(), s2_tr_xmhc.begin(), s2_tr_xmhc.end());
+    tr_yrout.insert(tr_yrout.end(), s2_tr_yrout.begin(), s2_tr_yrout.end());
+    s2_tr_xmhc.clear(); s2_tr_xmhc.shrink_to_fit();
+    s2_tr_yrout.clear(); s2_tr_yrout.shrink_to_fit();
+    const std::size_t tr_rows_all = tr_xmhc.size() / static_cast<std::size_t>(H);
+
     const int B_mlp = 2048;
-    const int n_mlp_batches = static_cast<int>(tr_rows / B_mlp);
+    const int n_mlp_batches = static_cast<int>(tr_rows_all / B_mlp);
     const int total_mlp_steps = n_mlp_batches * mlp_epochs;
-    std::vector<int> row_perm(tr_rows);
+    std::vector<int> row_perm(tr_rows_all);
     std::iota(row_perm.begin(), row_perm.end(), 0);
     std::vector<float> bx_h(static_cast<std::size_t>(B_mlp) * H), by_h(static_cast<std::size_t>(B_mlp) * H);
     bt::Tensor bx_d = bt::Tensor::empty_on(dev, B_mlp, H, bt::Dtype::FP32);
@@ -349,7 +366,7 @@ int run(int argc, char** argv) {
         bt::cast(w_dn, dn16, dt);
         double top1_sum = 0.0, top1_s2_sum = 0.0;
         for (int ci = 0; ci < n_va; ++ci) {
-            const SeqRec& sr = va_seqs[static_cast<std::size_t>(ci)];
+            const SeqCacheRec& sr = va_seqs[static_cast<std::size_t>(ci)];
             bt::Tensor h_bf = bt::Tensor::from_raw_bytes_on(dev, sr.h_bf16.data(), L, mtp.SH, bt::Dtype::BF16, sr.h_bf16.size() * 2);
             bt::Tensor h32;
             bt::cast(h_bf, h32, bt::Dtype::FP32);
@@ -452,25 +469,26 @@ int run(int argc, char** argv) {
     float best_va_s2 = -1.0f;
 
     if (step2_rank > 0 && n_s2_tr > 0) {
-        std::printf("[distill-mtp] Stage-B: building self-feeding 4-stream targets on %d sequences...\n", n_s2_tr);
+        std::printf("[distill-mtp] Stage-B: building multi-step (j=1 & j=2) self-feeding 4-stream targets on %d sequences...\n", n_s2_tr);
         std::fflush(stdout);
         const int T2 = seq_T - 1;
-        const std::size_t s2_rows = static_cast<std::size_t>(n_s2_tr) * T2;
+        const int T3 = seq_T - 2;
+        const std::size_t s2_rows = static_cast<std::size_t>(n_s2_tr) * (T2 + T3);
         std::vector<uint16_t> s2_hin_bf16(s2_rows * mtp.SH);
         std::vector<uint16_t> s2_dhp_f16(s2_rows * mtp.SH);
 
+        std::size_t write_row = 0;
         for (int ci = 0; ci < n_s2_tr; ++ci) {
-            const SeqRec& sr = s2_tr_seqs[static_cast<std::size_t>(ci)];
+            const SeqCacheRec& sr = s2_tr_seqs[static_cast<std::size_t>(ci)];
             bt::Tensor h_bf = bt::Tensor::from_raw_bytes_on(dev, sr.h_bf16.data(), L, mtp.SH, bt::Dtype::BF16, sr.h_bf16.size() * 2);
             bt::Tensor h32;
             bt::cast(h_bf, h32, bt::Dtype::FP32);
             bt::Tensor e1 = bt::Tensor::from_raw_bytes_on(dev, sr.e_f16.data(), seq_T, H, bt::Dtype::FP16, sr.e_f16.size() * 2);
             bt::Tensor h_in = flat_view(h32, 0, seq_T, mtp.SH);
-            bt::Tensor h_out, x_unused;
+            bt::Tensor h_out1, x_unused;
             mtp.forward_seq(h_in, e1, false, &d_gu16, &d_dn16, nullptr, nullptr, nullptr,
-                            nullptr, nullptr, nullptr, h_out, x_unused);
+                            nullptr, nullptr, nullptr, h_out1, x_unused);
 
-            // Compute hp_teach (from h32[1..seq_T-1]) and hp_self (from h_out[0..seq_T-2])
             auto compute_hp = [&](const bt::Tensor& hs) {
                 bt::Tensor hn, hp;
                 bt::hyper_norm(hs, mtp.pre_nh, H, mtp.eps, dt, hn);
@@ -480,17 +498,27 @@ int run(int argc, char** argv) {
                 hp.cols = mtp.SH;
                 return hp;
             };
-            bt::Tensor h_self = flat_view(h_out, 0, T2, mtp.SH);
-            bt::Tensor h_teach1 = flat_view(h32, mtp.SH, T2, mtp.SH);
-            bt::Tensor hp_self = compute_hp(h_self);
-            bt::Tensor hp_teach = compute_hp(h_teach1);
-            bt::axpby_inplace(hp_teach, hp_self, 1.0f, -1.0f);  // delta = hp_teach - hp_self
+            auto store_pair = [&](const bt::Tensor& h_self, const bt::Tensor& h_teach, int rows) {
+                bt::Tensor hp_self = compute_hp(h_self);
+                bt::Tensor hp_teach = compute_hp(h_teach);
+                bt::axpby_inplace(hp_teach, hp_self, 1.0f, -1.0f);
+                bt::Tensor h_self_bf;
+                bt::cast(h_self, h_self_bf, bt::Dtype::BF16);
+                const std::size_t off = write_row * mtp.SH;
+                h_self_bf.copy_to_host_raw(s2_hin_bf16.data() + off, static_cast<std::size_t>(rows) * mtp.SH * 2);
+                hp_teach.copy_to_host_raw(s2_dhp_f16.data() + off, static_cast<std::size_t>(rows) * mtp.SH * 2);
+                write_row += static_cast<std::size_t>(rows);
+            };
 
-            bt::Tensor h_self_bf;
-            bt::cast(h_self, h_self_bf, bt::Dtype::BF16);
-            const std::size_t off = static_cast<std::size_t>(ci) * T2 * mtp.SH;
-            h_self_bf.copy_to_host_raw(s2_hin_bf16.data() + off, static_cast<std::size_t>(T2) * mtp.SH * 2);
-            hp_teach.copy_to_host_raw(s2_dhp_f16.data() + off, static_cast<std::size_t>(T2) * mtp.SH * 2);
+            // j=1 target: h_out1[0..T2-1] -> h32[1..T2]
+            bt::Tensor h_self1 = flat_view(h_out1, 0, T2, mtp.SH);
+            store_pair(h_self1, flat_view(h32, mtp.SH, T2, mtp.SH), T2);
+
+            // j=2 target: run second self-fed step h_out2 from h_out1 -> h32[2..T3+1]
+            bt::Tensor h_out2, x2_unused;
+            mtp.forward_seq(h_self1, flat_view(e1, H, T2, H), false, &d_gu16, &d_dn16, nullptr, nullptr, nullptr,
+                            nullptr, nullptr, nullptr, h_out2, x2_unused);
+            store_pair(flat_view(h_out2, 0, T3, mtp.SH), flat_view(h32, 2 * mtp.SH, T3, mtp.SH), T3);
         }
 
         bt::Tensor s2_g = bt::Tensor::from_host_on(dev, best_s2_g.data(), mtp.SH, 1);
@@ -520,7 +548,7 @@ int run(int argc, char** argv) {
             bt::cast(s2_wb, wb16, dt);
             double s2_sum = 0.0;
             for (int ci = 0; ci < n_va; ++ci) {
-                const SeqRec& sr = va_seqs[static_cast<std::size_t>(ci)];
+                const SeqCacheRec& sr = va_seqs[static_cast<std::size_t>(ci)];
                 bt::Tensor h_bf = bt::Tensor::from_raw_bytes_on(dev, sr.h_bf16.data(), L, mtp.SH, bt::Dtype::BF16, sr.h_bf16.size() * 2);
                 bt::Tensor h32;
                 bt::cast(h_bf, h32, bt::Dtype::FP32);
@@ -605,6 +633,22 @@ int run(int argc, char** argv) {
         }
     }
 
+    // ── Spike 2A: Calibrate shortlist logit_scale for T=0.7 Leviathan-Chen acceptance ──
+    const float best_logit_scale = calibrate_logit_scale(
+        mtp, va_seqs, seq_T, H, shortlist_size, d_gu16, d_dn16, w_head_short, dev);
+
+    // ── Spike 2B: Head-to-head probe (Self-Fed MTP vs Unconditioned Parallel Block Heads) ──
+    if (run_probe_2b && step2_rank > 0) {
+        bt::Tensor bg = bt::Tensor::from_host_on(dev, best_s2_g.data(), mtp.SH, 1);
+        bt::Tensor bwa32 = bt::Tensor::from_host_on(dev, best_s2_wa.data(), step2_rank, mtp.SH);
+        bt::Tensor bwb32 = bt::Tensor::from_host_on(dev, best_s2_wb.data(), mtp.SH, step2_rank);
+        bt::Tensor bwa16, bwb16;
+        bt::cast(bwa32, bwa16, dt);
+        bt::cast(bwb32, bwb16, dt);
+        run_parallel_lookahead_probe(mtp, s2_tr_seqs, va_seqs, seq_T, H, d_gu16, d_dn16,
+                                     bg, bwa16, bwb16, w_head_short, dev, dt, rng);
+    }
+
     // ── Export standalone `brolm_qwen4_mtp_draft` checkpoint ──
     const fs::path out_p(out_dir);
     fs::create_directories(out_p);
@@ -630,6 +674,7 @@ int run(int argc, char** argv) {
     dc.shared_inter = mtp.inter;
     dc.distilled_inter = distilled_inter;
     dc.step2_rank = step2_rank;
+    dc.logit_scale = best_logit_scale;
     {
         std::ofstream f(out_p / "config.json");
         f << dc.to_json();
