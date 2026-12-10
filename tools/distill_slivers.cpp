@@ -1,6 +1,6 @@
 // brolm_distill_slivers — Fast unpadded packed-varlen GPU distillation of
-// stacked 3-layer cache-resident ReflexModel slivers (`router`, `plan`, `act`, `critic`, `mono`)
-// with Qwen4-35B-A3B projection cache (`teacher_init.safetensors`, `--reuse-init`).
+// cache-resident ReflexModel slivers with configurable per-model layer depth (`name:layers`)
+// and Qwen4-35B-A3B projection cache (`teacher_init.safetensors`, `--reuse-init`).
 
 #include "distill_slivers_jsonl.h"
 
@@ -87,6 +87,7 @@ struct LayerW {
 
 struct ModelTask {
     std::string name;
+    int layers = 0;
     std::vector<sliver_data::Sample> tr_raw, va_raw;
     std::vector<sliver_data::PackedSample> tr_pack;
 };
@@ -450,12 +451,12 @@ void train_one_sliver(const std::string& name,
 
 int run(int argc, char** argv) {
     std::string teacher_dir = "/home/j/projects/brolm/weights/Qwen4-35B-A3B";
-    std::string data_dir = "/home/j/projects/brolm/weights/slivers/data";
-    std::string out_dir = "/home/j/projects/brolm/weights/slivers";
-    std::string models_csv = "router,plan,act,critic,mono";
-    int Lcnt = 3, D = 512, I = 1536, heads = 8, V_short = 8192, ple_buckets = 16384, seq_T = 512;
-    int epochs = 22, batch_size = 16, anchor_samples = 24;
-    float lr_max = 1.8e-3f;
+    std::string data_dir = "/home/j/projects/brolm/weights/hierarchy/data";
+    std::string out_dir = "/home/j/projects/brolm/weights/hierarchy";
+    std::string models_csv = "l1_act:4,l1_critic:4,l1_observe:6,l2_skill:6,l3_meta:8";
+    int Lcnt = 6, D = 512, I = 1536, heads = 8, V_short = 16384, ple_buckets = 16384, seq_T = 512;
+    int epochs = 22, batch_size = 16, anchor_samples = 16;
+    float lr_max = 1.2e-3f;
     bool reuse_init = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -471,6 +472,7 @@ int run(int argc, char** argv) {
         else if (a == "--layers") Lcnt = std::stoi(next());
         else if (a == "--hidden") D = std::stoi(next());
         else if (a == "--inter") I = std::stoi(next());
+        else if (a == "--heads") heads = std::stoi(next());
         else if (a == "--shortlist") V_short = std::stoi(next());
         else if (a == "--seq") seq_T = std::stoi(next());
         else if (a == "--epochs") epochs = std::stoi(next());
@@ -491,14 +493,21 @@ int run(int argc, char** argv) {
     const int V = 248320;
     const int hd = D / heads;
 
-    const auto model_names = split_csv(models_csv);
+    const auto model_specs = split_csv(models_csv);
     std::vector<ModelTask> tasks;
     std::vector<std::vector<sliver_data::Sample>> all_ds;
-    for (const auto& nm : model_names) {
+    for (const auto& spec : model_specs) {
         ModelTask mt;
-        mt.name = nm;
-        mt.tr_raw = sliver_data::load_jsonl((fs::path(data_dir) / (nm + "_train.jsonl")).string());
-        mt.va_raw = sliver_data::load_jsonl((fs::path(data_dir) / (nm + "_val.jsonl")).string());
+        const auto colon = spec.find(':');
+        if (colon != std::string::npos) {
+            mt.name = spec.substr(0, colon);
+            mt.layers = std::stoi(spec.substr(colon + 1));
+        } else {
+            mt.name = spec;
+            mt.layers = Lcnt;
+        }
+        mt.tr_raw = sliver_data::load_jsonl((fs::path(data_dir) / (mt.name + "_train.jsonl")).string());
+        mt.va_raw = sliver_data::load_jsonl((fs::path(data_dir) / (mt.name + "_val.jsonl")).string());
         all_ds.push_back(mt.tr_raw);
         all_ds.push_back(mt.va_raw);
         tasks.push_back(std::move(mt));
@@ -512,14 +521,23 @@ int run(int argc, char** argv) {
     if (reuse_init && fs::exists(cache_p)) {
         st::File cf = st::File::open(cache_p.string());
         const auto& slv = cf.get("shortlist_ids");
-        V_short = static_cast<int>(slv.numel());
-        shortlist_ids.resize(static_cast<std::size_t>(V_short));
-        std::memcpy(shortlist_ids.data(), slv.data, shortlist_ids.size() * 4);
-        vocab_to_short.assign(static_cast<std::size_t>(V), -1);
-        for (int i = 0; i < V_short; ++i) vocab_to_short[static_cast<std::size_t>(shortlist_ids[static_cast<std::size_t>(i)])] = i;
-        st::upload_as(cf.get("init_tok_emb"), V_short, D, bt::Dtype::FP32, init_tok_emb);
-        st::upload_as(cf.get("init_head"), V_short, D, bt::Dtype::FP32, init_head);
-        std::printf("[distill-slivers] reused cached Qwen4 teacher projection (%d shortlist) in %.2fs\n", V_short, sec_since(t_all));
+        const auto& emv = cf.get("init_tok_emb");
+        const int cached_v = static_cast<int>(slv.numel());
+        if (emv.numel() == static_cast<std::size_t>(cached_v) * static_cast<std::size_t>(D)) {
+            V_short = cached_v;
+            shortlist_ids.resize(static_cast<std::size_t>(V_short));
+            std::memcpy(shortlist_ids.data(), slv.data, shortlist_ids.size() * 4);
+            vocab_to_short.assign(static_cast<std::size_t>(V), -1);
+            for (int i = 0; i < V_short; ++i) vocab_to_short[static_cast<std::size_t>(shortlist_ids[static_cast<std::size_t>(i)])] = i;
+            st::upload_as(emv, V_short, D, bt::Dtype::FP32, init_tok_emb);
+            st::upload_as(cf.get("init_head"), V_short, D, bt::Dtype::FP32, init_head);
+            std::printf("[distill-slivers] reused cached Qwen4 teacher projection (%d shortlist, D=%d) in %.2fs\n",
+                        V_short, D, sec_since(t_all));
+        } else {
+            std::printf("[distill-slivers] cached teacher_init hidden/shortlist mismatch; rebuilding...\n");
+            reuse_init = false;
+            sliver_data::build_shared_shortlist(tok, V, V_short, eos_id, all_ds, shortlist_ids, vocab_to_short);
+        }
     } else {
         sliver_data::build_shared_shortlist(tok, V, V_short, eos_id, all_ds, shortlist_ids, vocab_to_short);
     }
@@ -651,12 +669,12 @@ int run(int argc, char** argv) {
     for (std::size_t ti = 0; ti < tasks.size(); ++ti) {
         const auto& mt = tasks[ti];
         train_one_sliver(mt.name, out_dir, tok_path, tok, dev, V, V_short, eos_id,
-                         D, I, Lcnt, heads, hd, ple_buckets, seq_T,
+                         D, I, mt.layers, heads, hd, ple_buckets, seq_T,
                          epochs, batch_size, lr_max,
                          shortlist_ids, vocab_to_short, init_tok_emb, init_head,
                          mt.tr_pack, mt.va_raw, 0x900100ULL + ti * 1337ULL);
     }
-    std::printf("[distill-slivers] ALL %zu 3-layer slivers distilled in %.1fs!\n", tasks.size(), sec_since(t_all));
+    std::printf("[distill-slivers] ALL %zu slivers distilled in %.1fs!\n", tasks.size(), sec_since(t_all));
     return 0;
 }
 
