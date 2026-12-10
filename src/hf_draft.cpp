@@ -698,7 +698,7 @@ std::vector<int32_t> generate_speculative(
     const int V_short = dm->config().shortlist_size;
     std::vector<float> draft_logits_short;
     std::vector<float> full_draft_logits;
-    if (has_grammar || !greedy || has_penalties) full_draft_logits.resize(static_cast<std::size_t>(vocab));
+    if (has_grammar || has_penalties) full_draft_logits.resize(static_cast<std::size_t>(vocab));
 
     // Pre-allocated vectors for speculative cycle
     std::vector<int32_t> draft_toks;
@@ -755,46 +755,57 @@ std::vector<int32_t> generate_speculative(
             }
             int32_t d_tok = sl_ids[static_cast<std::size_t>(short_idx)];
             if (!fast_greedy) {
-                std::fill(full_draft_logits.begin(), full_draft_logits.end(),
-                          -std::numeric_limits<float>::infinity());
-                for (int i = 0; i < V_short; ++i) {
-                    full_draft_logits[static_cast<std::size_t>(sl_ids[static_cast<std::size_t>(i)])] =
-                        draft_logits_short[static_cast<std::size_t>(i)];
-                }
-                if (has_grammar && !mask_row(draft_grammar, full_draft_logits)) {
-                    break;  // no allowed shortlist continuation; verify what we have
-                }
-                if (greedy) {
-                    d_tok = sample_token(full_draft_logits.data(), vocab, sp, rng,
-                                         has_penalties ? draft_ctx.data() : nullptr,
-                                         has_penalties ? static_cast<int>(draft_ctx.size()) : 0);
-                } else {
-                    std::vector<float> q_full = compute_sampling_probs(
-                        full_draft_logits.data(), vocab, sp,
-                        has_penalties ? draft_ctx.data() : nullptr,
-                        has_penalties ? static_cast<int>(draft_ctx.size()) : 0);
-                    // Sample d_tok from q_full over shortlist
+                if (!greedy && !has_grammar && !has_penalties) {
+                    std::vector<float> q_sl = compute_sampling_probs(draft_logits_short.data(), V_short, sp);
                     double r = u01(rng), acc = 0.0;
                     d_tok = sl_ids[0];
                     for (int i = 0; i < V_short; ++i) {
-                        const int32_t vid = sl_ids[static_cast<std::size_t>(i)];
-                        acc += q_full[static_cast<std::size_t>(vid)];
-                        if (r < acc) { d_tok = vid; break; }
-                    }
-                    std::vector<float> q_sl(static_cast<std::size_t>(V_short));
-                    for (int i = 0; i < V_short; ++i) {
-                        q_sl[static_cast<std::size_t>(i)] = q_full[static_cast<std::size_t>(sl_ids[static_cast<std::size_t>(i)])];
+                        acc += q_sl[static_cast<std::size_t>(i)];
+                        if (r < acc) { d_tok = sl_ids[static_cast<std::size_t>(i)]; break; }
                     }
                     draft_q_short.push_back(std::move(q_sl));
-                }
-                if (has_grammar) {
-                    if (stop && d_tok == eos_id) {
-                        draft_toks.push_back(d_tok);
-                        break;
+                } else {
+                    std::fill(full_draft_logits.begin(), full_draft_logits.end(),
+                              -std::numeric_limits<float>::infinity());
+                    for (int i = 0; i < V_short; ++i) {
+                        full_draft_logits[static_cast<std::size_t>(sl_ids[static_cast<std::size_t>(i)])] =
+                            draft_logits_short[static_cast<std::size_t>(i)];
                     }
-                    draft_grammar.accept(get_token_str(d_tok));
+                    if (has_grammar && !mask_row(draft_grammar, full_draft_logits)) {
+                        break;  // no allowed shortlist continuation; verify what we have
+                    }
+                    if (greedy) {
+                        d_tok = sample_token(full_draft_logits.data(), vocab, sp, rng,
+                                             has_penalties ? draft_ctx.data() : nullptr,
+                                             has_penalties ? static_cast<int>(draft_ctx.size()) : 0);
+                    } else {
+                        std::vector<float> q_full = compute_sampling_probs(
+                            full_draft_logits.data(), vocab, sp,
+                            has_penalties ? draft_ctx.data() : nullptr,
+                            has_penalties ? static_cast<int>(draft_ctx.size()) : 0);
+                        // Sample d_tok from q_full over shortlist
+                        double r = u01(rng), acc = 0.0;
+                        d_tok = sl_ids[0];
+                        for (int i = 0; i < V_short; ++i) {
+                            const int32_t vid = sl_ids[static_cast<std::size_t>(i)];
+                            acc += q_full[static_cast<std::size_t>(vid)];
+                            if (r < acc) { d_tok = vid; break; }
+                        }
+                        std::vector<float> q_sl(static_cast<std::size_t>(V_short));
+                        for (int i = 0; i < V_short; ++i) {
+                            q_sl[static_cast<std::size_t>(i)] = q_full[static_cast<std::size_t>(sl_ids[static_cast<std::size_t>(i)])];
+                        }
+                        draft_q_short.push_back(std::move(q_sl));
+                    }
+                    if (has_grammar) {
+                        if (stop && d_tok == eos_id) {
+                            draft_toks.push_back(d_tok);
+                            break;
+                        }
+                        draft_grammar.accept(get_token_str(d_tok));
+                    }
+                    if (has_penalties) draft_ctx.push_back(d_tok);
                 }
-                if (has_penalties) draft_ctx.push_back(d_tok);
             }
             draft_toks.push_back(d_tok);
             cur_tok = d_tok;

@@ -214,11 +214,18 @@ std::vector<float> compute_sampling_probs(const float* logits, int vocab,
         out[static_cast<std::size_t>(argmax(effective_logits, vocab))] = 1.0f;
         return out;
     }
-    std::sort(order.begin(), order.end(), [&](int a, int b) {
-        return probs[static_cast<std::size_t>(a)] > probs[static_cast<std::size_t>(b)];
-    });
+    auto cmp = [&](int a, int b) {
+        const float pa = probs[static_cast<std::size_t>(a)];
+        const float pb = probs[static_cast<std::size_t>(b)];
+        return pa != pb ? pa > pb : a < b;
+    };
     std::size_t keep = order.size();
-    if (p.top_k > 0 && static_cast<std::size_t>(p.top_k) < keep) keep = static_cast<std::size_t>(p.top_k);
+    if (p.top_k > 0 && static_cast<std::size_t>(p.top_k) < keep) {
+        keep = static_cast<std::size_t>(p.top_k);
+        std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(keep), order.end(), cmp);
+    } else {
+        std::sort(order.begin(), order.end(), cmp);
+    }
     if (p.top_p < 1.0f) {
         double cum = 0.0;
         std::size_t nucleus = 0;
@@ -318,16 +325,20 @@ int sample_token(const float* logits, int vocab, const SamplingParams& p,
         return argmax(effective_logits, vocab);
     }
 
-    std::sort(order.begin(), order.end(), [&](int a, int b) {
-        return probs[static_cast<std::size_t>(a)] >
-               probs[static_cast<std::size_t>(b)];
-    });
+    auto cmp = [&](int a, int b) {
+        const float pa = probs[static_cast<std::size_t>(a)];
+        const float pb = probs[static_cast<std::size_t>(b)];
+        return pa != pb ? pa > pb : a < b;
+    };
 
     std::size_t keep = order.size();
 
-    // Top-K cutoff
+    // Top-K cutoff (partial_sort avoids O(V log V) sort on 248k-token vocabs)
     if (p.top_k > 0 && static_cast<std::size_t>(p.top_k) < keep) {
         keep = static_cast<std::size_t>(p.top_k);
+        std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(keep), order.end(), cmp);
+    } else {
+        std::sort(order.begin(), order.end(), cmp);
     }
 
     // Top-P (nucleus) cutoff
