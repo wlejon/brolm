@@ -4,6 +4,8 @@
 #include "brolm/hf.h"
 #include "brolm/hf_draft.h"
 #include "brolm/hf_draft_train.h"
+#include "brolm/hf_reflex.h"
+#include "../tools/distill_copy_head.h"
 #include "brolm/detail/generate.h"
 #include "brolm/grammar.h"
 
@@ -697,6 +699,185 @@ void test_draft_trainer_grad_check() {
     std::printf("PASS test_draft_trainer_grad_check\n");
 }
 
+void test_copy_head_grad_and_parity() {
+    // 1. Finite-difference gradient check on sliver_copy::copy_head_forward_backward
+    //    including alt_short peer routing (gs, bcs) and 1-gram/2-gram induction (ind_a1, ind_a2)
+    const int N_b = 8, K_act = 3, V_s = 12, Dc = 8;
+    const std::vector<int32_t> sl_raw = {2, 5, 6, 2, 3, 5, 6, 9};
+    std::vector<int32_t> alt_short(V_s, -1);
+    alt_short[5] = 10; alt_short[10] = 5;  // peer pair: e.g. " Seattle" <-> "Seattle"
+    alt_short[6] = 11; alt_short[11] = 6;
+    const std::vector<int32_t> act_rows = {3, 5, 7};
+    const std::vector<int32_t> act_base = {0, 4, 4};
+    const std::vector<int32_t> act_ns = {10, 10, 8};  // 10 via alt_short[5], 8 NOT in ctx!
+
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+    auto rvec = [&](int n) {
+        std::vector<float> v(static_cast<std::size_t>(n));
+        for (float& x : v) x = dist(rng);
+        return v;
+    };
+    std::vector<float> z_act = rvec(K_act * V_s), qc = rvec(K_act * Dc),
+                       kcur = rvec(N_b * Dc), kprev = rvec(N_b * Dc), gc = rvec(K_act), gs = rvec(K_act),
+                       w_rg = rvec(Dc);
+    float bg = 0.15f, bcs = -0.2f, ind_a1 = 1.8f, ind_a2 = 1.3f, w_align = 0.45f;
+    const float inv_s = 1.0f / static_cast<float>(K_act);
+    auto eval_loss = [&]() {
+        return sliver_copy::copy_head_forward_backward(
+            N_b, K_act, V_s, Dc, sl_raw, alt_short, act_rows, act_base, act_ns,
+            z_act, qc, kcur, kprev, gc, gs, bg, bcs, ind_a1, ind_a2, inv_s, w_rg, w_align, 1).loss_sum * inv_s;
+    };
+    const auto base = sliver_copy::copy_head_forward_backward(
+        N_b, K_act, V_s, Dc, sl_raw, alt_short, act_rows, act_base, act_ns,
+        z_act, qc, kcur, kprev, gc, gs, bg, bcs, ind_a1, ind_a2, inv_s, w_rg, w_align, 1);
+    const auto mt = sliver_copy::copy_head_forward_backward(
+        N_b, K_act, V_s, Dc, sl_raw, alt_short, act_rows, act_base, act_ns,
+        z_act, qc, kcur, kprev, gc, gs, bg, bcs, ind_a1, ind_a2, inv_s, w_rg, w_align, 3);
+    CHECK(std::fabs(base.loss_sum - mt.loss_sum) < 1e-6);
+    CHECK(std::fabs(base.d_w_align - mt.d_w_align) < 1e-6);
+    for (std::size_t i = 0; i < base.d_kc_cur.size(); ++i) CHECK(std::fabs(base.d_kc_cur[i] - mt.d_kc_cur[i]) < 1e-6);
+
+    auto check_vec = [&](const char* nm, std::vector<float>& vec, const std::vector<float>& ana) {
+        const float eps = 1e-3f;
+        double worst = 0.0;
+        for (std::size_t i = 0; i < vec.size(); ++i) {
+            const float orig = vec[i];
+            vec[i] = orig + eps; const double lp = eval_loss();
+            vec[i] = orig - eps; const double lm = eval_loss();
+            vec[i] = orig;
+            const double num = (lp - lm) / (2.0 * eps);
+            const double rel = std::fabs(num - ana[i]) / std::max(1e-3, std::max(std::fabs(num), std::fabs(static_cast<double>(ana[i]))));
+            if (rel > worst) worst = rel;
+        }
+        std::printf("  [copy gradcheck %-10s] worst_rel=%.6f\n", nm, worst);
+        CHECK(worst < 2e-3);
+    };
+    auto check_scalar = [&](const char* nm, float& val, float ana) {
+        const float eps = 1e-3f;
+        const float orig = val;
+        val = orig + eps; const double lp = eval_loss();
+        val = orig - eps; const double lm = eval_loss();
+        val = orig;
+        const double num = (lp - lm) / (2.0 * eps);
+        const double rel = std::fabs(num - ana) / std::max(1e-3, std::max(std::fabs(num), std::fabs(static_cast<double>(ana))));
+        std::printf("  [copy gradcheck %-10s] worst_rel=%.6f\n", nm, rel);
+        CHECK(rel < 2e-3);
+    };
+    check_vec("dZ_act", z_act, base.dZ_act);
+    check_vec("d_qc_act", qc, base.d_qc_act);
+    check_vec("d_kc_cur", kcur, base.d_kc_cur);
+    check_vec("d_kc_prev", kprev, base.d_kc_prev);
+    check_vec("d_gc_act", gc, base.d_gc_act);
+    check_vec("d_gs_act", gs, base.d_gs_act);
+    check_vec("d_w_rg", w_rg, base.d_w_rg);
+    check_scalar("d_bg", bg, base.d_bg);
+    check_scalar("d_bcs", bcs, base.d_bcs);
+    check_scalar("d_ind_a1", ind_a1, base.d_ind_a1);
+    check_scalar("d_ind_a2", ind_a2, base.d_ind_a2);
+    check_scalar("d_w_align", w_align, base.d_w_align);
+    std::printf("PASS test_copy_head_grad_and_parity\n");
+}
+
+void test_reflex_cudagraph_and_prefix_cache() {
+    const fs::path rdir = fs::temp_directory_path() / "brolm_test_reflex_copy";
+    fs::remove_all(rdir);
+    fs::create_directories(rdir);
+
+    brolm::hf::ReflexConfig cfg;
+    cfg.hidden = 128;
+    cfg.intermediate = 256;
+    cfg.layers = 2;
+    cfg.heads = 2;
+    cfg.head_dim = 64;
+    cfg.ple_buckets = 64;
+    cfg.shortlist_size = 32;
+    cfg.vocab_size = 256;
+    cfg.eos_token_id = 31;
+    {
+        std::ofstream f(rdir / "config.json");
+        f << cfg.to_json();
+    }
+
+    Rng rng;
+    rng.s = 0x515253545556ULL;
+    BufStore bs;
+    bs.f32s.reserve(64);
+    bs.f16s.reserve(64);
+    bs.i32s.reserve(8);
+    std::vector<int32_t> sl(static_cast<std::size_t>(cfg.shortlist_size));
+    for (int i = 0; i < cfg.shortlist_size; ++i) sl[static_cast<std::size_t>(i)] = i;
+    bs.add_i32("shortlist_ids", sl);
+    bs.add_f32("tok_embed.weight", {cfg.shortlist_size, cfg.hidden}, rng, 0.08f);
+    bs.add_f32("ple_table.weight", {cfg.ple_buckets, cfg.hidden}, rng, 0.04f);
+    for (int l = 0; l < cfg.layers; ++l) {
+        const std::string pre = "layers." + std::to_string(l) + ".";
+        bs.add_f32_const(pre + "ln1.weight", {cfg.hidden}, 1.0f);
+        bs.add_f32(pre + "qkv.weight", {3 * cfg.hidden, cfg.hidden}, rng, 0.05f);
+        bs.add_f32(pre + "o.weight", {cfg.hidden, cfg.hidden}, rng, 0.05f);
+        bs.add_f32_const(pre + "ln2.weight", {cfg.hidden}, 1.0f);
+        bs.add_f32(pre + "gate_up.weight", {2 * cfg.intermediate, cfg.hidden}, rng, 0.05f);
+        bs.add_f32(pre + "down.weight", {cfg.hidden, cfg.intermediate}, rng, 0.05f);
+    }
+    bs.add_f32_const("final_norm.weight", {cfg.hidden}, 1.0f);
+    bs.add_f32("lm_head_short.weight", {cfg.shortlist_size, cfg.hidden}, rng, 0.06f);
+    const int Dc = 16;
+    bs.add_f32("copy_wq", {Dc, cfg.hidden}, rng, 0.08f);
+    bs.add_f32("copy_wk", {Dc, cfg.hidden}, rng, 0.08f);
+    bs.add_f32("copy_wk_prev", {Dc, cfg.hidden}, rng, 0.08f);
+    bs.add_f32("copy_wg", {1, cfg.hidden}, rng, 0.08f);
+    bs.add_f32_const("copy_bg", {1}, 0.8f);
+    bs.add_f32("copy_ws", {1, cfg.hidden}, rng, 0.08f);
+    bs.add_f32_const("copy_bs", {1}, -0.3f);
+    bs.add_f32("copy_ind", {2}, rng, 0.5f);
+    bs.add_f32("copy_wrg", {Dc}, rng, 0.1f);
+    bs.add_f32_const("copy_walign", {1}, 0.25f);
+    std::vector<int32_t> alt(static_cast<std::size_t>(cfg.shortlist_size), -1);
+    alt[5] = 6; alt[6] = 5;
+    bs.add_i32("copy_alt_short", alt);
+    st::write_file((rdir / "model.safetensors").string(), bs.entries);
+
+    auto model = brolm::hf::ReflexModel::load(rdir.string());
+    CHECK(model && model->has_copy_head());
+
+    auto decode_fn = [](int32_t id) { return "t" + std::to_string(id); };
+    auto encode_fn = [](const std::string&) { return std::vector<int32_t>{}; };
+    brolm::detail::GenerateOptions opts;
+    opts.max_new_tokens = 12;
+    opts.sampling.temperature = 0.0f;
+    opts.stop_on_eos = false;
+
+    // Shared prefix with an OOV token (120) + distinct suffixes with distinct OOV tokens (140 vs 155)
+    const std::vector<int32_t> prompt_a = {1, 4, 120, 7, 5, 9, 12, 140, 3, 8};
+    const std::vector<int32_t> prompt_b = {1, 4, 120, 7, 5, 9, 12, 155, 11, 2};
+    const std::vector<int32_t> prompt_c = {1, 4, 120, 7, 5, 9, 12, 155, 11, 2, 6, 13};
+
+    model->reset_cache();
+    const auto out_a1 = model->generate(prompt_a, cfg.eos_token_id, opts, nullptr, decode_fn, nullptr, nullptr, encode_fn);
+    CHECK(model->last_prefix_hit() == 0);
+    const auto out_b_cached = model->generate(prompt_b, cfg.eos_token_id, opts, nullptr, decode_fn, nullptr, nullptr, encode_fn);
+    CHECK(model->last_prefix_hit() == 7);
+    const auto out_c_cached = model->generate(prompt_c, cfg.eos_token_id, opts, nullptr, decode_fn, nullptr, nullptr, encode_fn);
+    CHECK(model->last_prefix_hit() == 10);
+
+    model->reset_cache();
+    const auto out_b_fresh = model->generate(prompt_b, cfg.eos_token_id, opts, nullptr, decode_fn, nullptr, nullptr, encode_fn);
+    CHECK(model->last_prefix_hit() == 0);
+    CHECK(out_b_cached == out_b_fresh);
+
+    model->reset_cache();
+    const auto out_c_fresh = model->generate(prompt_c, cfg.eos_token_id, opts, nullptr, decode_fn, nullptr, nullptr, encode_fn);
+    CHECK(model->last_prefix_hit() == 0);
+    CHECK(out_c_cached == out_c_fresh);
+
+    const double step_ms = model->bench_step_ms(24);
+    std::printf("  [reflex copy+graph+LCP] hit_b=%d hit_c=%d step_ms=%.4f parity=EXACT\n",
+                7, 10, step_ms);
+    CHECK(std::isfinite(step_ms) && step_ms > 0.0);
+    fs::remove_all(rdir);
+    std::printf("PASS test_reflex_cudagraph_and_prefix_cache\n");
+}
+
 }  // namespace
 
 int main() {
@@ -705,6 +886,8 @@ int main() {
     test_speculative_equivalence();
     test_qwen4_scale_draft_latency();
     test_draft_trainer_grad_check();
+    test_copy_head_grad_and_parity();
+    test_reflex_cudagraph_and_prefix_cache();
     if (g_fails > 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_fails);
         return 1;

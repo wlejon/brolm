@@ -67,7 +67,8 @@ struct ReflexState {
     brotensor::Tensor stage_f;            // (1, D) at dt: tok_embed + ple_unigram + ple_bigram
     brotensor::Tensor stage_i;            // (2, 1) INT32: [pos, pos + 1]
     brotensor::Tensor cos_t, sin_t;       // (1, hd / 2) FP32
-    brotensor::Tensor x, qkv, attn, proj, mlp, logits_short, argmax_d;
+    brotensor::Tensor x, qkv, attn, proj, mlp, mlp_act, logits_short, argmax_d;
+    brotensor::Tensor copy_proj;          // (1, 3*Dc + 1 + has_strip) at dt
 
     // Prefill scratch (L >= 1)
     brotensor::Tensor p_x, p_qkv, p_q, p_k, p_v, p_attn, p_proj, p_mlp;
@@ -77,6 +78,20 @@ struct ReflexState {
 
     std::vector<float> host_f32;
     std::vector<uint16_t> host_f16;
+
+    // Exact vocab IDs cached in K/V at positions [0 .. len-1] for LCP prefix reuse
+    std::vector<int32_t> ctx_vocab_ids;
+
+    // Optional induction-shifted pointer-generator copy head state
+    std::vector<int32_t> ctx_short_ids;
+    std::vector<float> ctx_kc_prev;      // (copy_dim,) W_ck_prev * x_norm[len - 1]
+    std::vector<float> ctx_kc_prev_all;  // (len * copy_dim,) W_ck_prev * x_norm[0..len-1]
+    std::vector<float> ctx_k_copy;       // (len * copy_dim,) K_copy[0..len-1]
+    // Open-vocab dynamic prompt-OOV extension tables (indices V_short + k)
+    std::vector<int32_t> dyn_vocab_ids;
+    std::vector<int32_t> dyn_alt_ext;
+    std::vector<std::string> dyn_pieces;
+    std::vector<std::pair<int32_t, int32_t>> short_alt_override;
 };
 
 class ReflexModel {
@@ -90,6 +105,9 @@ public:
     const std::vector<int32_t>& vocab_to_short() const { return vocab_to_short_; }
 
     void reset(ReflexState& s, int max_seq) const;
+    void rewind(ReflexState& s, int new_len) const;
+    void reset_cache() const;
+    int last_prefix_hit() const { return last_prefix_hit_; }
 
     // Prefill prompt tokens `ids[0..L)` and return shortlist logits for the last position (or argmax).
     void prefill(ReflexState& s, const int32_t* ids, int L, bool greedy_argmax,
@@ -99,7 +117,7 @@ public:
     void step(ReflexState& s, int32_t tok_id, bool greedy_argmax,
               int32_t& out_short_idx, std::vector<float>* out_logits_short) const;
 
-    // Full standalone generation (greedy, stochastic, optional Grammar masked over shortlist!).
+    // Full standalone generation (greedy, stochastic, optional Grammar masked over shortlist + dynamic OOV copy!).
     std::vector<int32_t> generate(
         const std::vector<int32_t>& prompt_ids,
         int eos_id,
@@ -107,7 +125,8 @@ public:
         const std::vector<std::string>* shortlist_pieces = nullptr,
         const std::function<std::string(int32_t)>& decode_fn = nullptr,
         brolm::detail::TokenCallback callback = nullptr,
-        const std::atomic<bool>* cancel = nullptr) const;
+        const std::atomic<bool>* cancel = nullptr,
+        const std::function<std::vector<int32_t>(const std::string&)>& encode_fn = nullptr) const;
 
     // Isolated VulkanGraph step latency (ms/token).
     double bench_step_ms(int steps = 128) const;
@@ -115,6 +134,8 @@ public:
     // Mean & minimum top1-top2 logit margin (nats) across multi-option choice steps of last generate().
     double last_mean_margin() const { return last_mean_margin_; }
     double last_min_margin() const { return last_min_margin_; }
+    bool has_copy_head() const { return has_copy_head_; }
+    int copy_dim() const { return copy_dim_; }
 
     std::atomic<bool> busy{false};
 
@@ -122,6 +143,16 @@ private:
     ReflexModel() = default;
     void ensure_rope(int n) const;
     void gather_embed_f32(int32_t prev1, int32_t cur, float* dst_d) const;
+    int32_t resolve_ext_id(const ReflexState& s, int32_t tid) const;
+    int32_t ext_to_vocab(const ReflexState& s, int32_t ext_id) const;
+    int32_t alt_of_ext(const ReflexState& s, int32_t ext_id) const;
+    void prepare_prompt_oov(ReflexState& s,
+                            const std::vector<int32_t>& prompt_ids,
+                            const std::vector<std::string>* sl_pieces,
+                            const std::function<std::string(int32_t)>& decode_fn,
+                            const std::function<std::vector<int32_t>(const std::string&)>& encode_fn) const;
+    int32_t mix_copy_logits(const ReflexState& s, const float* qc, float g_logit, float gs_logit,
+                            const std::vector<float>& vocab_logits, std::vector<float>& out_logits) const;
 
     ReflexConfig cfg_;
     brotensor::Device dev_;
@@ -137,9 +168,24 @@ private:
     std::vector<ReflexLayerW> layers_;
     brotensor::Tensor final_g_, w_head_short_;  // (V_short, D) Q4_K or dt
 
+    bool has_copy_head_ = false;
+    bool has_copy_strip_ = false;
+    int copy_dim_ = 0;
+    int copy_proj_rows_ = 0;
+    brotensor::Tensor copy_wk_, copy_wk_prev_, copy_wall_;
+    float copy_bg_ = 0.0f;
+    float copy_bs_ = 0.0f;
+    float copy_ind_a1_ = 0.0f;
+    float copy_ind_a2_ = 0.0f;
+    float copy_walign_ = 0.0f;
+    std::vector<float> copy_wrg_;
+    std::vector<int32_t> copy_alt_short_;
+
     mutable std::vector<float> inv_freq_;
     mutable brotensor::Tensor cos_all_, sin_all_;
     mutable int rope_cap_ = 0;
+    mutable ReflexState cached_state_;
+    mutable int last_prefix_hit_ = 0;
     mutable double last_mean_margin_ = 0.0;
     mutable double last_min_margin_ = 0.0;
 };

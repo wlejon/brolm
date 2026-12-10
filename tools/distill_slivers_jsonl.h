@@ -82,8 +82,21 @@ inline void build_shared_shortlist(const brolm::qwen::Tokenizer& tok, int V, int
             for (int32_t id : tok.encode(s.prompt)) add_sl(id);
         }
     }
-    // 4. Fill remaining shortlist slots from common base Qwen4 vocab IDs
-    for (int32_t id = 0; static_cast<int>(shortlist_ids.size()) < V_short && id < V; ++id) add_sl(id);
+    // 3.5. Add space/no-space single-token BPE peers for all corpus tokens
+    const std::size_t base_n = shortlist_ids.size();
+    for (std::size_t i = 0; i < base_n && static_cast<int>(shortlist_ids.size()) < V_short; ++i) {
+        const std::string pc = tok.decode({shortlist_ids[i]});
+        if (pc.empty()) continue;
+        std::string peer_s;
+        if (pc[0] == ' ' && pc.size() > 1) peer_s = pc.substr(1);
+        else if (pc[0] != ' ') peer_s = " " + pc;
+        else continue;
+        const auto pids = tok.encode(peer_s);
+        if (pids.size() == 1) add_sl(pids[0]);
+    }
+    // 4. Pad remaining shortlist slots from the unused high tail (V-1 downwards) so unseen English
+    //    words never land in untrained shortlist rows and instead route cleanly via dynamic prompt-OOV copy.
+    for (int32_t id = V - 1; static_cast<int>(shortlist_ids.size()) < V_short && id >= 0; --id) add_sl(id);
 }
 
 inline PackedSample pack_sample(const brolm::qwen::Tokenizer& tok, const Sample& s, int eos_id, int seq_T,

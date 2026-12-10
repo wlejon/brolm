@@ -241,6 +241,84 @@ std::unique_ptr<ReflexModel> ReflexModel::load(const std::string& dir) {
     m->final_g_ = upload_f32_vec(sf, "final_norm.weight", D, m->dev_);
     m->w_head_short_ = upload_mat(sf, "lm_head_short.weight", cfg.shortlist_size, D, m->dev_, m->dt_, true);
 
+    if (const st::TensorView* cwq = sf.find("copy_wq")) {
+        if (cwq->shape.size() != 2 || cwq->shape[1] != D) fail("copy_wq shape mismatch");
+        const int Dc = static_cast<int>(cwq->shape[0]);
+        m->has_copy_head_ = true;
+        m->copy_dim_ = Dc;
+        m->copy_wk_ = upload_mat(sf, "copy_wk", Dc, D, m->dev_, m->dt_, false);
+        m->copy_wk_prev_ = upload_mat(sf, "copy_wk_prev", Dc, D, m->dev_, m->dt_, false);
+        const st::TensorView& v_wk = sf.get("copy_wk");
+        const st::TensorView& v_wkp = sf.get("copy_wk_prev");
+        const st::TensorView& v_wg = sf.get("copy_wg");
+        const st::TensorView* v_ws = sf.find("copy_ws");
+        if (v_wk.numel() != static_cast<int64_t>(Dc) * D ||
+            v_wkp.numel() != static_cast<int64_t>(Dc) * D ||
+            v_wg.numel() != D) {
+            fail("copy head weight shape mismatch");
+        }
+        m->has_copy_strip_ = (v_ws != nullptr);
+        if (v_ws && v_ws->numel() != D) fail("copy_ws shape mismatch");
+        m->copy_proj_rows_ = 3 * Dc + 1 + (m->has_copy_strip_ ? 1 : 0);
+
+        // Stack [copy_wk; copy_wk_prev; copy_wq; copy_wg; (copy_ws)] into ONE fused matrix
+        // so single-token decode runs inside a single captured CudaGraph/VulkanGraph!
+        std::vector<float> wall_h(static_cast<std::size_t>(m->copy_proj_rows_) * D);
+        auto copy_view_rows = [&](const st::TensorView& src, int rows, int dst_row0) {
+            for (int r = 0; r < rows; ++r) {
+                add_row_from_view(&src, r, D, wall_h.data() + static_cast<std::size_t>(dst_row0 + r) * D, false);
+            }
+        };
+        copy_view_rows(v_wk, Dc, 0);
+        copy_view_rows(v_wkp, Dc, Dc);
+        copy_view_rows(*cwq, Dc, 2 * Dc);
+        copy_view_rows(v_wg, 1, 3 * Dc);
+        if (v_ws) copy_view_rows(*v_ws, 1, 3 * Dc + 1);
+        m->copy_wall_ = bt::Tensor::empty_on(m->dev_, m->copy_proj_rows_, D, m->dt_);
+        std::vector<uint16_t> tmp16;
+        pack_host_f32_to_dt(wall_h.data(), m->copy_proj_rows_ * D, m->dt_, m->copy_wall_, tmp16);
+
+        if (const st::TensorView* cbg = sf.find("copy_bg")) {
+            if (cbg->dtype == st::Dtype::F32) {
+                std::memcpy(&m->copy_bg_, cbg->data, sizeof(float));
+            } else if (cbg->dtype == st::Dtype::F16) {
+                uint16_t bits = 0;
+                std::memcpy(&bits, cbg->data, sizeof(uint16_t));
+                m->copy_bg_ = bt::fp16_bits_to_fp32(bits);
+            }
+        }
+        m->copy_alt_short_.assign(static_cast<std::size_t>(cfg.shortlist_size), -1);
+        if (const st::TensorView* calt = sf.find("copy_alt_short")) {
+            if (calt->dtype == st::Dtype::I32 && calt->numel() == cfg.shortlist_size) {
+                std::memcpy(m->copy_alt_short_.data(), calt->data, m->copy_alt_short_.size() * sizeof(int32_t));
+            }
+        }
+        if (m->has_copy_strip_) {
+            if (const st::TensorView* cbs = sf.find("copy_bs")) {
+                if (cbs->dtype == st::Dtype::F32) std::memcpy(&m->copy_bs_, cbs->data, sizeof(float));
+            }
+        }
+        if (const st::TensorView* cind = sf.find("copy_ind")) {
+            if (cind->dtype == st::Dtype::F32 && cind->numel() == 2) {
+                float ind2[2] = {0.0f, 0.0f};
+                std::memcpy(ind2, cind->data, sizeof(ind2));
+                m->copy_ind_a1_ = ind2[0];
+                m->copy_ind_a2_ = ind2[1];
+            }
+        }
+        m->copy_wrg_.assign(static_cast<std::size_t>(Dc), 0.0f);
+        if (const st::TensorView* cwrg = sf.find("copy_wrg")) {
+            if (cwrg->dtype == st::Dtype::F32 && cwrg->numel() == Dc) {
+                std::memcpy(m->copy_wrg_.data(), cwrg->data, m->copy_wrg_.size() * sizeof(float));
+            }
+        }
+        if (const st::TensorView* cwa = sf.find("copy_walign")) {
+            if (cwa->dtype == st::Dtype::F32 && cwa->numel() == 1) {
+                std::memcpy(&m->copy_walign_, cwa->data, sizeof(float));
+            }
+        }
+    }
+
     const int half = cfg.head_dim / 2;
     m->inv_freq_.resize(static_cast<std::size_t>(half));
     for (int i = 0; i < half; ++i) {
@@ -284,7 +362,7 @@ void ReflexModel::gather_embed_f32(int32_t prev1, int32_t cur, float* dst_d) con
 }
 
 void ReflexModel::reset(ReflexState& s, int max_seq) const {
-    const int D = cfg_.hidden;
+    const int D = cfg_.hidden, I = cfg_.intermediate;
     const bool realloc = (s.max_seq < max_seq || static_cast<int>(s.K.size()) != cfg_.layers);
     if (realloc) {
         s = ReflexState{};
@@ -299,11 +377,65 @@ void ReflexModel::reset(ReflexState& s, int max_seq) const {
         s.stage_i = bt::Tensor::zeros_on(dev_, 2, 1, bt::Dtype::INT32);
         s.cos_t = bt::Tensor::zeros_on(dev_, 1, cfg_.head_dim / 2, bt::Dtype::FP32);
         s.sin_t = bt::Tensor::zeros_on(dev_, 1, cfg_.head_dim / 2, bt::Dtype::FP32);
+        s.x = bt::Tensor::zeros_on(dev_, 1, D, dt_);
+        s.qkv = bt::Tensor::zeros_on(dev_, 1, 3 * D, dt_);
+        s.attn = bt::Tensor::zeros_on(dev_, 1, D, dt_);
+        s.proj = bt::Tensor::zeros_on(dev_, 1, D, dt_);
+        s.mlp = bt::Tensor::zeros_on(dev_, 1, 2 * I, dt_);
+        s.mlp_act = bt::Tensor::zeros_on(dev_, 1, I, dt_);
+        s.logits_short = bt::Tensor::zeros_on(dev_, 1, cfg_.shortlist_size, dt_);
         s.argmax_d = bt::Tensor::zeros_on(dev_, 1, 1, bt::Dtype::INT32);
+        if (has_copy_head_) {
+            s.copy_proj = bt::Tensor::zeros_on(dev_, 1, copy_proj_rows_, dt_);
+        }
         s.host_f32.resize(static_cast<std::size_t>(D));
     }
     s.len = 0;
     s.ctx_prev1 = cfg_.eos_token_id;
+    s.ctx_vocab_ids.clear();
+    s.ctx_vocab_ids.reserve(static_cast<std::size_t>(max_seq));
+    s.ctx_short_ids.clear();
+    s.ctx_k_copy.clear();
+    s.ctx_kc_prev_all.clear();
+    s.dyn_vocab_ids.clear();
+    s.dyn_alt_ext.clear();
+    s.dyn_pieces.clear();
+    s.short_alt_override.clear();
+    if (has_copy_head_) {
+        s.ctx_short_ids.reserve(static_cast<std::size_t>(max_seq));
+        s.ctx_k_copy.reserve(static_cast<std::size_t>(max_seq) * static_cast<std::size_t>(copy_dim_));
+        s.ctx_kc_prev_all.reserve(static_cast<std::size_t>(max_seq) * static_cast<std::size_t>(copy_dim_));
+        s.ctx_kc_prev.assign(static_cast<std::size_t>(copy_dim_), 0.0f);
+    }
+}
+
+void ReflexModel::rewind(ReflexState& s, int new_len) const {
+    const int n = std::clamp(new_len, 0, s.len);
+    s.len = n;
+    s.ctx_vocab_ids.resize(static_cast<std::size_t>(n));
+    s.ctx_prev1 = (n > 0) ? s.ctx_vocab_ids[static_cast<std::size_t>(n - 1)] : cfg_.eos_token_id;
+    if (has_copy_head_) {
+        const int Dc = copy_dim_;
+        s.ctx_short_ids.resize(static_cast<std::size_t>(n));
+        s.ctx_k_copy.resize(static_cast<std::size_t>(n) * static_cast<std::size_t>(Dc));
+        s.ctx_kc_prev_all.resize(static_cast<std::size_t>(n) * static_cast<std::size_t>(Dc));
+        if (n > 0) {
+            std::memcpy(s.ctx_kc_prev.data(),
+                        s.ctx_kc_prev_all.data() + static_cast<std::size_t>(n - 1) * static_cast<std::size_t>(Dc),
+                        static_cast<std::size_t>(Dc) * sizeof(float));
+        } else {
+            s.ctx_kc_prev.assign(static_cast<std::size_t>(Dc), 0.0f);
+        }
+    }
+}
+
+void ReflexModel::reset_cache() const {
+    rewind(cached_state_, 0);
+    cached_state_.dyn_vocab_ids.clear();
+    cached_state_.dyn_alt_ext.clear();
+    cached_state_.dyn_pieces.clear();
+    cached_state_.short_alt_override.clear();
+    last_prefix_hit_ = 0;
 }
 
 void ReflexModel::prefill(ReflexState& s, const int32_t* ids, int L, bool greedy_argmax,
@@ -347,7 +479,60 @@ void ReflexModel::prefill(ReflexState& s, const int32_t* ids, int L, bool greedy
         lin(lw.w_down, s.p_x, s.p_proj);
         bt::add_inplace(u_in, s.p_proj);
     }
+    const int old_len = s.len;
     s.len += L;
+    for (int t = 0; t < L; ++t) s.ctx_vocab_ids.push_back(ids[t]);
+
+    if (has_copy_head_) {
+        bt::Tensor all_x_norm, kc_cur_t, kc_prev_t, last_proj_t, logits;
+        bt::rms_norm_forward(u_in, final_g_, cfg_.rms_norm_eps, all_x_norm);
+        bt::Tensor last_x_norm = row_view(all_x_norm, L - 1, 1);
+        lin(w_head_short_, last_x_norm, logits);
+        lin(copy_wk_, all_x_norm, kc_cur_t);
+        lin(copy_wk_prev_, all_x_norm, kc_prev_t);
+        lin(copy_wall_, last_x_norm, last_proj_t);
+
+        std::vector<uint8_t> raw_kcur(kc_cur_t.bytes()), raw_kprev(kc_prev_t.bytes()),
+            raw_proj(last_proj_t.bytes()), raw_log(logits.bytes());
+        kc_cur_t.copy_to_host_raw(raw_kcur.data(), raw_kcur.size());
+        kc_prev_t.copy_to_host_raw(raw_kprev.data(), raw_kprev.size());
+        last_proj_t.copy_to_host_raw(raw_proj.data(), raw_proj.size());
+        logits.copy_to_host_raw(raw_log.data(), raw_log.size());
+
+        std::vector<float> kcur_f, kprev_f, proj_f, v_log;
+        unpack_row_to_f32(raw_kcur.data(), kc_cur_t.dtype, L * copy_dim_, kcur_f);
+        unpack_row_to_f32(raw_kprev.data(), kc_prev_t.dtype, L * copy_dim_, kprev_f);
+        unpack_row_to_f32(raw_proj.data(), last_proj_t.dtype, copy_proj_rows_, proj_f);
+        unpack_row_to_f32(raw_log.data(), logits.dtype, cfg_.shortlist_size, v_log);
+
+        const int Dc = copy_dim_;
+        const std::size_t base_k = s.ctx_k_copy.size();
+        s.ctx_k_copy.resize(base_k + static_cast<std::size_t>(L) * Dc);
+        s.ctx_kc_prev_all.insert(s.ctx_kc_prev_all.end(), kprev_f.begin(), kprev_f.end());
+        for (int t = 0; t < L; ++t) {
+            s.ctx_short_ids.push_back(resolve_ext_id(s, ids[t]));
+            float* dst = s.ctx_k_copy.data() + base_k + static_cast<std::size_t>(t) * Dc;
+            const float* cur_p = kcur_f.data() + static_cast<std::size_t>(t) * Dc;
+            if (old_len + t == 0) {
+                std::memcpy(dst, cur_p, static_cast<std::size_t>(Dc) * sizeof(float));
+            } else {
+                const float* prev_p = (t == 0) ? s.ctx_kc_prev.data()
+                                               : (kprev_f.data() + static_cast<std::size_t>(t - 1) * Dc);
+                for (int d = 0; d < Dc; ++d) dst[d] = cur_p[d] + prev_p[d];
+            }
+        }
+        std::memcpy(s.ctx_kc_prev.data(), kprev_f.data() + static_cast<std::size_t>(L - 1) * Dc,
+                    static_cast<std::size_t>(Dc) * sizeof(float));
+
+        const float* qc_p = proj_f.data() + 2 * Dc;
+        const float g_val = proj_f[static_cast<std::size_t>(3 * Dc)];
+        const float gs_val = has_copy_strip_ ? proj_f[static_cast<std::size_t>(3 * Dc + 1)] : 0.0f;
+
+        std::vector<float> mixed;
+        out_short_idx = mix_copy_logits(s, qc_p, g_val, gs_val, v_log, mixed);
+        if (out_logits_short) *out_logits_short = std::move(mixed);
+        return;
+    }
 
     bt::Tensor last_u = row_view(u_in, L - 1, 1);
     bt::rms_norm_forward(last_u, final_g_, cfg_.rms_norm_eps, s.p_x);
@@ -411,13 +596,17 @@ void ReflexModel::step(ReflexState& s, int32_t tok_id, bool greedy_argmax,
             lin(lw.w_o, s.attn, s.proj);
             bt::fused_residual_rmsnorm(u, s.proj, lw.ln2_g, cfg_.rms_norm_eps, s.x);
             lin(lw.w_gate_up, s.x, s.mlp);
-            bt::swiglu_forward(s.mlp, s.x);
-            lin(lw.w_down, s.x, s.proj);
+            bt::swiglu_forward(s.mlp, s.mlp_act);
+            lin(lw.w_down, s.mlp_act, s.proj);
             bt::add_inplace(u, s.proj);
         }
         bt::rms_norm_forward(u, final_g_, cfg_.rms_norm_eps, s.x);
         lin(w_head_short_, s.x, s.logits_short);
-        bt::argmax_rows(s.logits_short, s.argmax_d);
+        if (has_copy_head_) {
+            lin(copy_wall_, s.x, s.copy_proj);
+        } else {
+            bt::argmax_rows(s.logits_short, s.argmax_d);
+        }
     };
 
     const bool can_cap = bt::graph_capture_available(dev_);
@@ -434,6 +623,41 @@ void ReflexModel::step(ReflexState& s, int32_t tok_id, bool greedy_argmax,
         s.graph.launch();
     }
     s.len = pos + 1;
+    s.ctx_vocab_ids.push_back(tok_id);
+
+    if (has_copy_head_) {
+        std::vector<uint8_t> raw_proj(s.copy_proj.bytes()), raw_log(s.logits_short.bytes());
+        s.copy_proj.copy_to_host_raw(raw_proj.data(), raw_proj.size());
+        s.logits_short.copy_to_host_raw(raw_log.data(), raw_log.size());
+
+        std::vector<float> proj_f, v_log;
+        unpack_row_to_f32(raw_proj.data(), s.copy_proj.dtype, copy_proj_rows_, proj_f);
+        unpack_row_to_f32(raw_log.data(), s.logits_short.dtype, cfg_.shortlist_size, v_log);
+
+        const int Dc = copy_dim_;
+        const float* kcur_p = proj_f.data();
+        const float* kprev_p = proj_f.data() + Dc;
+        const float* qc_p = proj_f.data() + 2 * Dc;
+        const float g_val = proj_f[static_cast<std::size_t>(3 * Dc)];
+        const float gs_val = has_copy_strip_ ? proj_f[static_cast<std::size_t>(3 * Dc + 1)] : 0.0f;
+
+        s.ctx_short_ids.push_back(resolve_ext_id(s, tok_id));
+        const std::size_t base_k = s.ctx_k_copy.size();
+        s.ctx_k_copy.resize(base_k + static_cast<std::size_t>(Dc));
+        float* dst = s.ctx_k_copy.data() + base_k;
+        if (pos == 0) {
+            std::memcpy(dst, kcur_p, static_cast<std::size_t>(Dc) * sizeof(float));
+        } else {
+            for (int d = 0; d < Dc; ++d) dst[d] = kcur_p[d] + s.ctx_kc_prev[static_cast<std::size_t>(d)];
+        }
+        s.ctx_kc_prev_all.insert(s.ctx_kc_prev_all.end(), kprev_p, kprev_p + Dc);
+        std::memcpy(s.ctx_kc_prev.data(), kprev_p, static_cast<std::size_t>(Dc) * sizeof(float));
+
+        std::vector<float> mixed;
+        out_short_idx = mix_copy_logits(s, qc_p, g_val, gs_val, v_log, mixed);
+        if (out_logits_short) *out_logits_short = std::move(mixed);
+        return;
+    }
 
     if (greedy_argmax) {
         s.argmax_d.copy_to_host_raw(&out_short_idx, sizeof(int32_t));
@@ -463,7 +687,8 @@ std::vector<int32_t> ReflexModel::generate(
     const std::vector<std::string>* shortlist_pieces,
     const std::function<std::string(int32_t)>& decode_fn,
     brolm::detail::TokenCallback callback,
-    const std::atomic<bool>* cancel) const {
+    const std::atomic<bool>* cancel,
+    const std::function<std::vector<int32_t>(const std::string&)>& encode_fn) const {
     brolm::detail::ModelGateGuard<ReflexModel> gate(const_cast<ReflexModel&>(*this), 0);
     std::vector<int32_t> out;
     if (prompt_ids.empty() || opts.max_new_tokens <= 0) return out;
@@ -494,22 +719,45 @@ std::vector<int32_t> ReflexModel::generate(
         }
     }
 
-    ReflexState rs;
-    reset(rs, static_cast<int>(prompt_ids.size()) + opts.max_new_tokens + 4);
+    ReflexState& rs = cached_state_;
+    const int need_seq = static_cast<int>(prompt_ids.size()) + opts.max_new_tokens + 16;
+    if (rs.max_seq < need_seq || static_cast<int>(rs.K.size()) != cfg_.layers) {
+        reset(rs, std::max(need_seq, 768));
+    }
+
+    int common = 0;
+    const int max_common = std::min(rs.len, static_cast<int>(prompt_ids.size()) - 1);
+    while (common < max_common &&
+           rs.ctx_vocab_ids[static_cast<std::size_t>(common)] == prompt_ids[static_cast<std::size_t>(common)]) {
+        ++common;
+    }
+    if (common < 4) common = 0;
+    last_prefix_hit_ = common;
+    rewind(rs, common);
+    if (has_copy_head_) {
+        prepare_prompt_oov(rs, prompt_ids, sl_pieces, decode_fn, encode_fn);
+    }
+
     std::vector<float> logits_s;
     double margin_sum = 0.0;
     double margin_min = std::numeric_limits<double>::infinity();
     int margin_cnt = 0;
 
     auto pick_token = [&](int32_t arg_sidx) -> int32_t {
-        if (fast_greedy) return shortlist_ids_[static_cast<std::size_t>(arg_sidx)];
+        if (fast_greedy) return ext_to_vocab(rs, arg_sidx);
+        const int V_ext = static_cast<int>(logits_s.size());
         if (has_grammar) {
             g_state.mask_logits(logits_s.data(), V_short, *sl_pieces, short_eos);
-            if (!brolm::detail::any_allowed(logits_s.data(), V_short)) return -1;
+            for (std::size_t k = 0; k < rs.dyn_pieces.size(); ++k) {
+                if (rs.dyn_pieces[k].empty() || !g_state.can_accept(rs.dyn_pieces[k])) {
+                    logits_s[static_cast<std::size_t>(V_short) + k] = -std::numeric_limits<float>::infinity();
+                }
+            }
+            if (!brolm::detail::any_allowed(logits_s.data(), V_ext)) return -1;
         }
         float b1 = -std::numeric_limits<float>::infinity();
         float b2 = -std::numeric_limits<float>::infinity();
-        for (int i = 0; i < V_short; ++i) {
+        for (int i = 0; i < V_ext; ++i) {
             const float v = logits_s[static_cast<std::size_t>(i)];
             if (v > b1) { b2 = b1; b1 = v; }
             else if (v > b2) { b2 = v; }
@@ -520,21 +768,24 @@ std::vector<int32_t> ReflexModel::generate(
             if (m < margin_min) margin_min = m;
             ++margin_cnt;
         }
-        const int sidx = sample_token(logits_s.data(), V_short, sp, rng);
-        return shortlist_ids_[static_cast<std::size_t>(sidx)];
+        const int sidx = sample_token(logits_s.data(), V_ext, sp, rng);
+        return ext_to_vocab(rs, sidx);
     };
 
     int32_t sidx = 0;
-    prefill(rs, prompt_ids.data(), static_cast<int>(prompt_ids.size()), fast_greedy,
+    prefill(rs, prompt_ids.data() + common, static_cast<int>(prompt_ids.size()) - common, fast_greedy,
             sidx, fast_greedy ? nullptr : &logits_s);
     for (int t = 0; t < opts.max_new_tokens; ++t) {
         if (cancel && cancel->load(std::memory_order_acquire)) break;
         const int32_t tok = pick_token(sidx);
         if (tok < 0 || (stop && tok == eos_id)) break;
-        const std::string text = (has_grammar || effective_cb)
-                                     ? (sl_pieces ? (*sl_pieces)[static_cast<std::size_t>(vocab_to_short_[static_cast<std::size_t>(tok)])]
-                                                  : (decode_fn ? decode_fn(tok) : std::string()))
-                                     : std::string();
+        std::string text;
+        if (has_grammar || effective_cb) {
+            const int32_t ex = resolve_ext_id(rs, tok);
+            if (ex >= 0 && ex < V_short && sl_pieces) text = (*sl_pieces)[static_cast<std::size_t>(ex)];
+            else if (ex >= V_short) text = rs.dyn_pieces[static_cast<std::size_t>(ex - V_short)];
+            else if (decode_fn) text = decode_fn(tok);
+        }
         if (has_grammar) g_state.accept(text);
         out.push_back(tok);
         if (effective_cb && !effective_cb(tok, text)) break;

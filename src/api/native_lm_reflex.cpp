@@ -73,6 +73,10 @@ static void decorateReflexModel(ObjectBuilder& b) {
         auto* w = hostReflexOf(self);
         return ev::fromDouble(w && w->model ? w->model->last_min_margin() : 0.0);
     });
+    b.accessor("lastPrefixHit", [](Value self, std::span<const Value>) {
+        auto* w = hostReflexOf(self);
+        return ev::fromDouble(w && w->model ? w->model->last_prefix_hit() : 0);
+    });
 
     b.def("generate", 1, [](Value self, std::span<const Value> a) -> Value {
         auto* w = hostReflexOf(self);
@@ -91,11 +95,20 @@ static void decorateReflexModel(ObjectBuilder& b) {
         try {
             brotensor::DeviceScope scope(w->device);
             const std::vector<std::string>* pieces = opts.grammar ? &w->shortlistPieces() : nullptr;
-            auto ids = w->model->generate(prompt, eos_id, opts, pieces);
+            auto dec_fn = [tok = w->tok](int32_t id) { return tok->decode(std::vector<int32_t>{id}); };
+            auto enc_fn = [tok = w->tok](const std::string& s) { return tok->encode(s); };
+            auto ids = w->model->generate(prompt, eos_id, opts, pieces, dec_fn, nullptr, nullptr, enc_fn);
             return makeInt32Array(ids.data(), ids.size());
         } catch (const std::exception& e) {
             return ev::throwError(std::string("LMReflexModel.generate: ") + e.what());
         }
+    });
+
+    b.def("resetCache", 0, [](Value self, std::span<const Value>) -> Value {
+        auto* w = hostReflexOf(self);
+        if (!w || !w->model) return ev::throwTypeError("LMReflexModel.resetCache: not an LMReflexModel");
+        w->model->reset_cache();
+        return ev::undefined();
     });
 
     b.def("benchStepMs", 0, [](Value self, std::span<const Value> a) -> Value {

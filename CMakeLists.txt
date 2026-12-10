@@ -157,6 +157,7 @@ target_sources(brolm PRIVATE
     src/hf_draft_mtp.cpp
     src/hf_draft_train.cpp
     src/hf_reflex.cpp
+    src/hf_reflex_copy.cpp
     src/hf_forward.cpp
     src/hf_hybrid_build.cpp
     src/hf_hybrid_forward.cpp
