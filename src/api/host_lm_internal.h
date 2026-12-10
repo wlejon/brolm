@@ -452,6 +452,8 @@ inline brolm::qwen::GenerateOptions parseGenerateOptions(Value v) {
     // it in the job), and generation clones its state, so the template is
     // never advanced.
     o.grammar = hostGrammarOf(ev::getProperty(opts.get(), "grammar"));
+    propFloat(opts.get(), "draftMargin", "draft_margin", o.spec_accept_margin);
+    propFloat(opts.get(), "draftStopMargin", "draft_stop_margin", o.draft_stop_margin);
 
     return o;
 }

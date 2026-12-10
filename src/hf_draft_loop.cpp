@@ -219,17 +219,33 @@ std::vector<int32_t> generate_speculative(
         int32_t post_step1_prev2 = ds.ctx_prev1;
         int32_t post_step1_prev1 = tok_frontier;
 
+        const bool adaptive_stop = (opts.draft_stop_margin > 0.0f);
         for (int j = 0; j < K; ++j) {
             int32_t short_idx = 0;
-            const bool fast_greedy = greedy && !has_grammar && !has_penalties;
+            const bool need_logits = !greedy || has_grammar || has_penalties || (adaptive_stop && j >= 1);
+            const bool fast_greedy = !need_logits;
             dm->step_draft(ds, model, j == 0 ? &h_frontier : nullptr, cur_tok, fast_greedy, short_idx,
                            fast_greedy ? nullptr : &draft_logits_short);
             if (j == 0) {
                 post_step1_prev2 = ds.ctx_prev2;
                 post_step1_prev1 = ds.ctx_prev1;
             }
+            if (adaptive_stop && j >= 1 && !draft_logits_short.empty()) {
+                float best1 = -std::numeric_limits<float>::infinity();
+                float best2 = -std::numeric_limits<float>::infinity();
+                int best_i = 0;
+                for (int i = 0; i < V_short; ++i) {
+                    const float v = draft_logits_short[static_cast<std::size_t>(i)];
+                    if (v > best1) { best2 = best1; best1 = v; best_i = i; }
+                    else if (v > best2) { best2 = v; }
+                }
+                short_idx = best_i;
+                if ((best1 - best2) < opts.draft_stop_margin) {
+                    break;  // uncertain tail token: verify the confident prefix we already drafted
+                }
+            }
             int32_t d_tok = sl_ids[static_cast<std::size_t>(short_idx)];
-            if (!fast_greedy) {
+            if (!greedy || has_grammar || has_penalties) {
                 if (!greedy && logit_scale != 1.0f) {
                     for (float& v : draft_logits_short) v *= logit_scale;
                 }
@@ -321,9 +337,33 @@ std::vector<int32_t> generate_speculative(
             bool match = false;
 
             if (greedy) {
-                chosen = static_cast<int32_t>(
-                    sample_token(row.data(), vocab, sp, rng, context.data(), static_cast<int>(context.size())));
-                match = (chosen == d_tok);
+                if (opts.spec_accept_margin > 0.0f) {
+                    if (has_penalties) {
+                        apply_repetition_penalties(row.data(), vocab, context.data(), static_cast<int>(context.size()), sp);
+                        apply_dry_penalty(row.data(), vocab, context.data(), static_cast<int>(context.size()), sp, vocab_ptr);
+                    }
+                    int best_id = 0;
+                    float best_v = -std::numeric_limits<float>::infinity();
+                    for (int i = 0; i < vocab; ++i) {
+                        if (row[static_cast<std::size_t>(i)] > best_v) {
+                            best_v = row[static_cast<std::size_t>(i)];
+                            best_id = i;
+                        }
+                    }
+                    const float dv = (d_tok >= 0 && d_tok < vocab) ? row[static_cast<std::size_t>(d_tok)]
+                                                                   : -std::numeric_limits<float>::infinity();
+                    if (d_tok == best_id || (std::isfinite(dv) && (best_v - dv) <= opts.spec_accept_margin)) {
+                        chosen = d_tok;
+                        match = true;
+                    } else {
+                        chosen = static_cast<int32_t>(best_id);
+                        match = false;
+                    }
+                } else {
+                    chosen = static_cast<int32_t>(
+                        sample_token(row.data(), vocab, sp, rng, context.data(), static_cast<int>(context.size())));
+                    match = (chosen == d_tok);
+                }
             } else {
                 const std::vector<float> p = compute_sampling_probs(
                     row.data(), vocab, sp, context.data(), static_cast<int>(context.size()));

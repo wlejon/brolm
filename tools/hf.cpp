@@ -70,6 +70,7 @@ int run(int argc, char** argv) {
     const std::string dir = argv[2];
     std::string ids_s, out;
     int new_tokens = 32, prompt = 128, reps = 3;
+    float draft_margin = 0.0f, draft_stop_margin = 0.0f;
     bool profile = false;
     brolm::hf::LoadOptions opts;
     for (int i = 3; i < argc; ++i) {
@@ -94,6 +95,8 @@ int run(int argc, char** argv) {
         else if (a == "--q4-trunk") opts.q4_trunk = true;
         else if (a == "--draft") opts.draft_path = next();
         else if (a == "--draft-k") opts.draft_k = std::stoi(next());
+        else if (a == "--draft-margin") draft_margin = std::stof(next());
+        else if (a == "--draft-stop-margin") draft_stop_margin = std::stof(next());
         else throw std::runtime_error("unknown option " + a);
     }
 
@@ -127,6 +130,8 @@ int run(int argc, char** argv) {
         g.max_new_tokens = new_tokens;
         g.stop_on_eos = false;
         g.sampling.temperature = 0.0f;
+        g.spec_accept_margin = draft_margin;
+        g.draft_stop_margin = draft_stop_margin;
         t0 = clk::now();
         const std::vector<int32_t> got = brolm::detail::generate(*model, ids, -1, g);
         const double ms = ms_since(t0);

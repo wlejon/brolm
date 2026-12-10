@@ -48,11 +48,13 @@ std::vector<float> last_row_fp32(const brotensor::Tensor& logits);
 // ─── Generation ────────────────────────────────────────────────────────────
 
 struct GenerateOptions {
-    int            max_new_tokens = 64;
+    int            max_new_tokens     = 64;
     SamplingParams sampling;
-    bool           stop_on_eos    = true;     // stop when eos_id is sampled
-    const Grammar* grammar        = nullptr;  // optional grammar constraint for logit masking
-    TokenCallback  on_token       = nullptr;  // optional token callback (returns false to stop)
+    bool           stop_on_eos        = true;     // stop when eos_id is sampled
+    const Grammar* grammar            = nullptr;  // optional grammar constraint for logit masking
+    TokenCallback  on_token           = nullptr;  // optional token callback (returns false to stop)
+    float          spec_accept_margin = 0.0f;     // >0: accept greedy draft tok if max_logit - logit[d] <= margin (respecting grammar)
+    float          draft_stop_margin  = 0.0f;     // >0: stop extending draft window at j>=1 when top1-top2 draft margin < threshold
 };
 
 }  // namespace brolm::detail
