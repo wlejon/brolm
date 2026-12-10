@@ -1,9 +1,42 @@
 #include "grammar/vocab_indexer.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 
 namespace brolm {
+
+namespace {
+
+template <class Word>
+Word load(const char* p) noexcept {
+    Word w;
+    std::memcpy(&w, p, sizeof(w));
+    return w;
+}
+
+// memcmp(a, b, len) == 0. Most tokens are under 16 bytes, and same_vocab
+// compares every one of them on every masked step: two overlapping words
+// settle those without a call per token.
+inline bool equal_bytes(const char* a, const char* b, size_t len) noexcept {
+    if (len >= 8 && len <= 16) {
+        return ((load<uint64_t>(a) ^ load<uint64_t>(b)) |
+                (load<uint64_t>(a + len - 8) ^ load<uint64_t>(b + len - 8))) == 0;
+    }
+    if (len >= 4 && len < 8) {
+        return ((load<uint32_t>(a) ^ load<uint32_t>(b)) |
+                (load<uint32_t>(a + len - 4) ^ load<uint32_t>(b + len - 4))) == 0;
+    }
+    if (len < 4) {
+        for (size_t i = 0; i < len; ++i) {
+            if (a[i] != b[i]) return false;
+        }
+        return true;
+    }
+    return std::memcmp(a, b, len) == 0;
+}
+
+}  // namespace
 
 VocabIndexer::VocabIndexer(const std::vector<std::string>& vocab,
                            brass::codegen::DfaFilterTokensFn filter_fn) {
@@ -16,7 +49,7 @@ bool VocabIndexer::same_vocab(const std::vector<std::string>& vocab) const noexc
         const uint32_t off = token_offsets_[i];
         const size_t len = token_offsets_[i + 1] - off;
         if (vocab[i].size() != len) return false;
-        if (len && std::memcmp(vocab[i].data(), token_bytes_.data() + off, len) != 0) return false;
+        if (!equal_bytes(vocab[i].data(), token_bytes_.data() + off, len)) return false;
     }
     return true;
 }

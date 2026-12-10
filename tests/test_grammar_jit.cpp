@@ -461,6 +461,18 @@ void test_vocab_cache_keyed_on_content() {
     CHECK(!idx.same_vocab(vb));
     std::vector<std::string> va_short(va.begin(), va.end() - 1);
     CHECK(!idx.same_vocab(va_short));
+
+    // One byte differing anywhere, in a token of any length, is another vocabulary.
+    for (size_t len = 1; len <= 40; ++len) {
+        std::vector<std::string> one = {"ab", std::string(len, 'q'), "cd"};
+        const VocabIndexer by_len(one);
+        CHECK(by_len.same_vocab(one));
+        for (size_t at = 0; at < len; ++at) {
+            one[1][at] = 'r';
+            CHECK(!by_len.same_vocab(one));
+            one[1][at] = 'q';
+        }
+    }
 }
 
 // ─── 6. Superoptimization, Equivalence Verification & On-Disk AOT Cache ──────
