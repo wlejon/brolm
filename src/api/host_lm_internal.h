@@ -21,6 +21,7 @@
 #include <brolm/gemma2.h>
 #include <brolm/gemma2_config.h>
 #include <brolm/hf.h>
+#include <brolm/hf_draft.h>
 #include <brolm/llama3_tokenizer.h>
 #include <brolm/qwen35_vl.h>
 #include <brolm/qwen3vl_vl.h>
@@ -138,6 +139,8 @@ struct LMDecoder {
     virtual void forward(const int32_t* ids, int L, brotensor::Tensor& out) = 0;
     // Logits of the LAST position only: what the decode loop samples from.
     virtual void forwardLast(const int32_t* ids, int L, brotensor::Tensor& out) = 0;
+    virtual bool hasDraft() const { return false; }
+    virtual brolm::hf::Model* hfModel() { return nullptr; }
 };
 
 struct QwenDecoder final : LMDecoder {
@@ -213,6 +216,8 @@ struct HfDecoder final : LMDecoder {
     void resetCache() override { m->reset_cache(); }
     void forward(const int32_t* ids, int L, brotensor::Tensor& out) override { m->forward(ids, L, out); }
     void forwardLast(const int32_t* ids, int L, brotensor::Tensor& out) override { m->forward_last(ids, L, out); }
+    bool hasDraft() const override { return m && m->has_draft(); }
+    brolm::hf::Model* hfModel() override { return m.get(); }
 };
 
 struct HostLMModel {

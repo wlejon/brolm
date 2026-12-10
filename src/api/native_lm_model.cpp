@@ -211,10 +211,31 @@ static std::vector<int32_t> runDecode(HostLMModel& hm,
                                       int eos_id,
                                       const brolm::qwen::GenerateOptions& opts,
                                       const std::function<bool(int32_t)>& onToken = nullptr,
-                                      const std::atomic<bool>* cancel = nullptr) {
+                                      const std::atomic<bool>* cancel = nullptr,
+                                      int draftStep = -1) {
     LMDecoder& model = *hm.model;
     std::vector<int32_t> generated;
     if (prompt.empty() || opts.max_new_tokens <= 0) return generated;
+
+    // Route through lossless speculative decoding when an HF draft model is attached.
+    if (auto* hfm = model.hfModel(); hfm && hfm->has_draft()) {
+        const int effK = draftStep >= 0 ? draftStep : hfm->draft_k();
+        if (effK > 0) {
+            const std::vector<std::string>* pieces = nullptr;
+            if (opts.grammar) {
+                pieces = &hm.pieces();
+                if (pieces->empty())
+                    throw std::runtime_error("opts.grammar needs the model's paired tokenizer (load it with bro.lm.loadQwen/loadMistral/loadGemma2/loadHf)");
+            }
+            std::function<std::string(int32_t)> dec = [pieces](int32_t id) -> std::string {
+                if (!pieces || id < 0 || static_cast<size_t>(id) >= pieces->size()) return {};
+                return (*pieces)[static_cast<size_t>(id)];
+            };
+            brolm::detail::TokenCallback cb;
+            if (onToken) cb = [&onToken](int32_t id, const std::string&) { return onToken(id); };
+            return brolm::hf::generate_speculative(*hfm, prompt, eos_id, opts, dec, std::move(cb), cancel, effK);
+        }
+    }
 
     const int vocab = model.vocabSize();
     std::optional<brolm::Grammar> grammar;
@@ -265,6 +286,12 @@ static int eosFor(const HostLMModel& w, Value opts) {
     return w.defaultEos;
 }
 
+static int draftStepFor(Value opts) {
+    double d = 0;
+    if (propNumber(opts, "draftStep", d)) return std::max(0, static_cast<int>(d));
+    return -1;
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // LMModel Decorator
 // ═══════════════════════════════════════════════════════════════════════════
@@ -301,6 +328,10 @@ static void decorateLMModel(ObjectBuilder& b) {
     b.accessor("busy", [](Value self, std::span<const Value>) {
         auto* w = hostLMModelOf(self);
         return ev::fromBool(w && w->generating.load(std::memory_order_acquire));
+    });
+    b.accessor("hasDraft", [](Value self, std::span<const Value>) {
+        auto* w = hostLMModelOf(self);
+        return ev::fromBool(w && w->model && w->model->hasDraft());
     });
 
     b.def("allocateCache", 1, [](Value self, std::span<const Value> a) -> Value {
@@ -362,16 +393,18 @@ static void decorateLMModel(ObjectBuilder& b) {
 
         brolm::qwen::GenerateOptions opts;
         int eos_id = w->defaultEos;
+        int draftStep = -1;
         if (a.size() >= 2 && ev::isObject(a[1])) {
             opts = parseGenerateOptions(a[1]);
             eos_id = eosFor(*w, a[1]);
+            draftStep = draftStepFor(a[1]);
         }
 
         BusyClaim claim(w->generating);
         if (!claim.ok()) return ev::throwError(std::string("generate: ") + kBusyMessage);
         try {
             brotensor::DeviceScope scope(w->device);
-            auto ids = runDecode(*w, prompt, eos_id, opts);
+            auto ids = runDecode(*w, prompt, eos_id, opts, nullptr, nullptr, draftStep);
             return makeInt32Array(ids.data(), ids.size());
         } catch (const std::exception& e) {
             return ev::throwError(std::string("generate: ") + e.what());
@@ -395,9 +428,11 @@ static void decorateLMModel(ObjectBuilder& b) {
 
         brolm::qwen::GenerateOptions opts;
         int eos_id = w->defaultEos;
+        int draftStep = -1;
         if (cbIdx == 2 && ev::isObject(a[1])) {
             opts = parseGenerateOptions(a[1]);
             eos_id = eosFor(*w, a[1]);
+            draftStep = draftStepFor(a[1]);
         }
 
         std::function<bool(int32_t)> hook = [&tokenCb](int32_t id) -> bool {
@@ -411,7 +446,7 @@ static void decorateLMModel(ObjectBuilder& b) {
         if (!claim.ok()) return ev::throwError(std::string("generateStream: ") + kBusyMessage);
         try {
             brotensor::DeviceScope scope(w->device);
-            auto ids = runDecode(*w, prompt, eos_id, opts, hook);
+            auto ids = runDecode(*w, prompt, eos_id, opts, hook, nullptr, draftStep);
             return makeInt32Array(ids.data(), ids.size());
         } catch (const std::exception& e) {
             return ev::throwError(std::string("generateStream: ") + e.what());
@@ -524,13 +559,16 @@ static void buildGemma2(const std::string& dir, brotensor::Device dev, BuiltLM<b
 
 // A checkpoint directory through brolm::hf, with its byte-level BPE
 // tokenizer.json (beside the weights or in tokenizer-compat/).
-static void buildHf(const std::string& dir, const std::string& tokPath, brotensor::Device dev,
-                    BuiltLM<brolm::qwen::Tokenizer>& out) {
+static void buildHf(const std::string& dir, const std::string& tokPath, const std::string& draftPath,
+                    int draftStep, brotensor::Device dev, BuiltLM<brolm::qwen::Tokenizer>& out) {
     auto mw = std::make_unique<HostLMModel>();
     mw->device = dev;
     {
         brotensor::DeviceScope scope(dev);
-        mw->model = std::make_unique<HfDecoder>(brolm::hf::Model::load(dir));
+        brolm::hf::LoadOptions lopts;
+        lopts.draft_path = draftPath;
+        lopts.draft_k = draftStep;
+        mw->model = std::make_unique<HfDecoder>(brolm::hf::Model::load(dir, lopts));
     }
     mw->weights_loaded = true;
     out.tok = std::make_shared<brolm::qwen::Tokenizer>(brolm::qwen::Tokenizer::from_tokenizer_json(tokPath));
@@ -648,13 +686,23 @@ Value js_loadHf(Value, std::span<const Value> a) {
         return ev::throwTypeError("loadHf(modelDir, opts?): dir string required");
     const std::string dir = resolvePath(ev::toUtf8(a[0]));
     std::string tokPath;
+    std::string draftPath;
+    int draftStep = 4;
     brotensor::init();
     brotensor::Device dev = autoDevice();
     if (a.size() >= 2 && ev::isObject(a[1])) {
         propString(a[1], "tokenizerPath", tokPath);
+        propString(a[1], "draftPath", draftPath);
+        double ds = 0;
+        if (propNumber(a[1], "draftStep", ds)) draftStep = std::max(0, static_cast<int>(ds));
         std::string err;
         if (!parseDeviceOpt(a[1], dev, err))
             return ev::throwTypeError(err);
+    }
+    if (PathRefusal r = checkReadAccess({dir})) return throwRefusal(r);
+    if (!draftPath.empty()) {
+        draftPath = resolvePath(draftPath);
+        if (PathRefusal r = checkReadAccess({draftPath})) return throwRefusal(r);
     }
     if (tokPath.empty()) {
         for (const fs::path p : {fs::path(dir) / "tokenizer.json", fs::path(dir) / "tokenizer-compat" / "tokenizer.json"})
@@ -666,12 +714,12 @@ Value js_loadHf(Value, std::span<const Value> a) {
             return ev::throwTypeError("loadHf: no tokenizer.json in " + dir + " (pass opts.tokenizerPath)");
     } else {
         tokPath = resolvePath(tokPath);
+        if (PathRefusal r = checkReadAccess({tokPath})) return throwRefusal(r);
     }
-    if (PathRefusal r = checkReadAccess({dir, tokPath})) return throwRefusal(r);
 
     using B = BuiltLM<brolm::qwen::Tokenizer>;
     return runLoad<B>(a, 1, "loadHf",
-        [dir, tokPath, dev](B& b) { buildHf(dir, tokPath, dev, b); },
+        [dir, tokPath, draftPath, draftStep, dev](B& b) { buildHf(dir, tokPath, draftPath, draftStep, dev, b); },
         [](B& b) { return wrapPair(b, [](auto& t) { return makeQwenTokenizerValue(t); }); });
 }
 
@@ -766,6 +814,7 @@ Value js_lm_generate(Value, std::span<const Value> a) {
         if (opts.max_new_tokens <= 0)
             return ev::throwTypeError("generate: opts.maxNewTokens must be > 0");
         const int eos_id = haveOpts ? eosFor(*w, a[2]) : w->defaultEos;
+        const int draftStep = haveOpts ? draftStepFor(a[2]) : -1;
         // The worker decodes against its own copy of the grammar, taken here
         // on the JS thread, so the JS Grammar object is never read off-thread.
         std::shared_ptr<brolm::Grammar> grammar;
@@ -780,12 +829,12 @@ Value js_lm_generate(Value, std::span<const Value> a) {
 
         auto res = std::make_shared<GenResult>();
         job->finish = [res](AsyncJob& j) { finishGenerate(res, j); };
-        return launchAsyncJob(job, [w, res, grammar, prompt = std::move(prompt), eos_id, opts](AsyncCore& core) {
+        return launchAsyncJob(job, [w, res, grammar, prompt = std::move(prompt), eos_id, opts, draftStep](AsyncCore& core) {
             brotensor::DeviceScope scope(w->device);
             res->ids = runDecode(*w, prompt, eos_id, opts, [&core](int32_t tok) -> bool {
                 core.pushToken(tok);
                 return !core.cancelled();
-            }, &core.handle->cancelled);
+            }, &core.handle->cancelled, draftStep);
         });
     }
 

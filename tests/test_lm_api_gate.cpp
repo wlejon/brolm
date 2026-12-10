@@ -10,6 +10,8 @@
 #include "embed/embed_access.h"
 #include "eval/eval.h"
 
+#include "brotensor/safetensors.h"
+
 #include <atomic>
 #include <cstdlib>
 #include <filesystem>
@@ -139,6 +141,12 @@ void runAccessGateTests() {
         {L + "loadMistral(" + js(ok / "m.gguf") + ", { tokenizerPath: " + js(hidden / "tekken.json") + " })",
          hidden / "tekken.json"},
         {L + "loadGemma2(" + js(hidden / "gemma") + ")", hidden / "gemma"},
+        {L + "loadHf(" + js(hidden / "hf") + ")", hidden / "hf"},
+        {L + "loadHf(" + js(ok / "hf") + ", { tokenizerPath: " + js(ok / "tok.json") +
+             ", draftPath: " + js(hidden / "draft") + " })",
+         hidden / "draft"},
+        {L + "loadHf(" + js(ok / "hf") + ", { tokenizerPath: " + js(hidden / "tok.json") + " })",
+         hidden / "tok.json"},
         {L + "loadQwen35(" + js(hidden / "q35") + ")", hidden / "q35"},
         {L + "loadQwen3VL(" + js(hidden / "qvl") + ")", hidden / "qvl"},
         {L + "loadNllb(" + js(hidden / "nllb") + ")", hidden / "nllb"},
@@ -194,4 +202,130 @@ void runAccessGateTests() {
     std::error_code ec;
     fs::remove_all(root, ec);
     std::cout << "  access gate [PASS]" << std::endl;
+
+    // Functional JS API test: loadHf(..., { draftPath, draftStep }) + model.hasDraft + bit-exact parity
+    std::cout << "[hf_draft] bro.lm.loadHf with draftPath & draftStep..." << std::endl;
+    namespace st = brotensor::safetensors;
+    const fs::path froot = fs::temp_directory_path() / "brolm_api_hf_draft";
+    const fs::path mdir = froot / "model";
+    const fs::path ddir = froot / "draft";
+    fs::remove_all(froot, ec);
+    fs::create_directories(mdir);
+    fs::create_directories(ddir);
+    {
+        // Minimal 1-layer dense LLaMA HF checkpoint (V=32, H=32, I=64, n_q=2, n_kv=2, hd=16)
+        std::ofstream(mdir / "config.json") << R"({
+  "model_type": "llama",
+  "hidden_size": 32,
+  "intermediate_size": 64,
+  "num_hidden_layers": 1,
+  "num_attention_heads": 2,
+  "num_key_value_heads": 2,
+  "vocab_size": 32,
+  "rms_norm_eps": 1e-6,
+  "rope_theta": 10000.0,
+  "tie_word_embeddings": true
+})";
+        std::ofstream(mdir / "tokenizer.json") << R"({
+  "version": "1.0",
+  "added_tokens": [{"id": 31, "content": "<|im_end|>", "special": true}],
+  "normalizer": null,
+  "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+  "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+  "model": {
+    "type": "BPE",
+    "vocab": {
+      "a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7,"i":8,"j":9,"k":10,"l":11,"m":12,"n":13,"o":14,"p":15,
+      "q":16,"r":17,"s":18,"t":19,"u":20,"v":21,"w":22,"x":23,"y":24,"z":25,"0":26,"1":27,"2":28,"3":29,"4":30,"<|im_end|>":31
+    },
+    "merges": []
+  }
+})";
+        uint64_t s = 0x123456789ULL;
+        auto next_f = [&]() {
+            uint64_t z = (s += 0x9e3779b97f4a7c15ULL);
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            return (static_cast<float>((z ^ (z >> 31)) & 0xffffff) / static_cast<float>(0x1000000) * 2.0f - 1.0f) * 0.1f;
+        };
+        std::vector<std::vector<float>> bufs;
+        bufs.reserve(32);
+        std::vector<st::WriteEntry> ents;
+        auto add_f = [&](const std::string& n, std::vector<int64_t> sh, bool ones = false) {
+            int64_t sz = 1; for (auto d : sh) sz *= d;
+            bufs.emplace_back(static_cast<size_t>(sz), ones ? 1.0f : 0.0f);
+            if (!ones) for (float& v : bufs.back()) v = next_f();
+            ents.push_back({n, st::Dtype::F32, std::move(sh), bufs.back().data(), bufs.back().size() * 4});
+        };
+        add_f("model.embed_tokens.weight", {32, 32});
+        add_f("model.layers.0.input_layernorm.weight", {32}, true);
+        add_f("model.layers.0.self_attn.q_proj.weight", {32, 32});
+        add_f("model.layers.0.self_attn.k_proj.weight", {32, 32});
+        add_f("model.layers.0.self_attn.v_proj.weight", {32, 32});
+        add_f("model.layers.0.self_attn.o_proj.weight", {32, 32});
+        add_f("model.layers.0.post_attention_layernorm.weight", {32}, true);
+        add_f("model.layers.0.mlp.gate_proj.weight", {64, 32});
+        add_f("model.layers.0.mlp.up_proj.weight", {64, 32});
+        add_f("model.layers.0.mlp.down_proj.weight", {32, 64});
+        add_f("model.norm.weight", {32}, true);
+        st::write_file((mdir / "model.safetensors").string(), ents);
+
+        // Minimal matching brolm_eagle_ple_draft checkpoint
+        std::ofstream(ddir / "config.json") << R"({
+  "model_type": "brolm_eagle_ple_draft",
+  "teacher_hidden": 32,
+  "hidden": 16,
+  "intermediate": 32,
+  "layers": 1,
+  "heads": 2,
+  "head_dim": 8,
+  "ple_buckets": 16,
+  "shortlist_size": 16,
+  "vocab_size": 32,
+  "eos_token_id": 31,
+  "rope_theta": 10000.0,
+  "rms_norm_eps": 1e-6
+})";
+        std::vector<int32_t> sl(16);
+        for (int i = 0; i < 16; ++i) sl[static_cast<size_t>(i)] = i * 2;
+        bufs.clear();
+        ents.clear();
+        ents.push_back({"shortlist_ids", st::Dtype::I32, {16}, sl.data(), sl.size() * 4});
+        add_f("ple_table.weight", {16, 16});
+        add_f("g_h", {32}, true);
+        add_f("g_e", {32}, true);
+        add_f("w_he.weight", {16, 64});
+        add_f("layers.0.ln1_g", {16}, true);
+        add_f("layers.0.w_qkv.weight", {48, 16});
+        add_f("layers.0.w_o.weight", {16, 16});
+        add_f("layers.0.ln2_g", {16}, true);
+        add_f("layers.0.w_gate_up.weight", {64, 16});
+        add_f("layers.0.w_down.weight", {16, 32});
+        add_f("final_g", {16}, true);
+        add_f("w_out.weight", {32, 16});
+        st::write_file((ddir / "model.safetensors").string(), ents);
+    }
+
+    const std::string res = evalString(
+        "(function() {\n"
+        "  const plain = bro.lm.loadHf(" + js(mdir) + ", { device: 'cpu' });\n"
+        "  if (plain.model.hasDraft !== false) return 'plain.hasDraft=' + plain.model.hasDraft;\n"
+        "  const pair = bro.lm.loadHf(" + js(mdir) + ", { device: 'cpu', draftPath: " + js(ddir) + ", draftStep: 4 });\n"
+        "  if (pair.model.hasDraft !== true) return 'pair.hasDraft=' + pair.model.hasDraft;\n"
+        "  const p = [0, 1, 2, 3];\n"
+        "  const r0 = Array.from(pair.model.generate(p, { maxNewTokens: 16, stopOnEos: false, draftStep: 0, sampling: { temperature: 0 } }));\n"
+        "  const r4 = Array.from(pair.model.generate(p, { maxNewTokens: 16, stopOnEos: false, draftStep: 4, sampling: { temperature: 0 } }));\n"
+        "  if (r0.length !== 16 || r0.join(',') !== r4.join(',')) return 'sync mismatch: ' + r0 + ' vs ' + r4;\n"
+        "  const st = [];\n"
+        "  const rs = Array.from(pair.model.generateStream(p, { maxNewTokens: 16, stopOnEos: false, draftStep: 4, sampling: { temperature: 0 } }, id => { st.push(id); return true; }));\n"
+        "  if (rs.join(',') !== r0.join(',') || st.join(',') !== r0.join(',')) return 'stream mismatch';\n"
+        "  let asyncIds = null;\n"
+        "  const h = bro.lm.generate(pair.model, p, { maxNewTokens: 16, stopOnEos: false, draftStep: 4, sampling: { temperature: 0 }, onDone(ids) { asyncIds = Array.from(ids); } });\n"
+        "  h.wait();\n"
+        "  if (!asyncIds || asyncIds.join(',') !== r0.join(',')) return 'async mismatch: ' + asyncIds;\n"
+        "  return 'ok';\n"
+        "})()");
+    fs::remove_all(froot, ec);
+    GCHECK(res == "ok", "loadHf draft API test failed: " + res);
+    std::cout << "  loadHf draftPath/draftStep/hasDraft [PASS]" << std::endl;
 }
