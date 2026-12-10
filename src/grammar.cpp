@@ -212,6 +212,22 @@ Grammar Grammar::bnf(const std::string& bnf_text) {
     return g;
 }
 
+namespace {
+
+// The JSON grammars' whitespace: up to 24 characters in a row, a line break
+// and deep indentation. Unbounded, a model that leans towards whitespace may
+// write nothing else until its tokens run out, and the reply is no JSON.
+// Nested like bounded_list, so each position has one way through.
+std::string ws_rule() {
+    constexpr int kMaxWs = 24;
+    std::string out = "ws      ::= ";
+    for (int i = 0; i < kMaxWs; ++i) out += "([ \\t\\n\\r] ";
+    for (int i = 0; i < kMaxWs; ++i) out += ")?";
+    return out + "\n";
+}
+
+}  // namespace
+
 Grammar Grammar::json_value() {
     static const std::string kJsonValBnf = R"(
 root    ::= ws value ws
@@ -223,8 +239,7 @@ string  ::= "\"" ([^"\\] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a
 number  ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [+-]? [0-9]+)?
 boolean ::= "true" | "false"
 null    ::= "null"
-ws      ::= [ \t\n\r]*
-)";
+)" + ws_rule();
     return Grammar::bnf(kJsonValBnf);
 }
 
@@ -239,8 +254,7 @@ string  ::= "\"" ([^"\\] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a
 number  ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [+-]? [0-9]+)?
 boolean ::= "true" | "false"
 null    ::= "null"
-ws      ::= [ \t\n\r]*
-)";
+)" + ws_rule();
     return Grammar::bnf(kJsonObjBnf);
 }
 
@@ -255,8 +269,7 @@ string  ::= "\"" ([^"\\] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a
 number  ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [+-]? [0-9]+)?
 boolean ::= "true" | "false"
 null    ::= "null"
-ws      ::= [ \t\n\r]*
-)";
+)" + ws_rule();
     return Grammar::bnf(kJsonArrBnf);
 }
 
@@ -447,8 +460,7 @@ Grammar Grammar::json_schema(const std::string& schema_json) {
             "number  ::= \"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ([eE] [+-]? [0-9]+)?\n" +
             "boolean ::= \"true\" | \"false\"\n" +
             "null    ::= \"null\"\n" +
-            "ws      ::= [ \\t\\n\\r]*\n" +
-            bnf.str();
+            ws_rule() + bnf.str();
 
         return Grammar::bnf(full_bnf);
     } catch (const std::exception&) {

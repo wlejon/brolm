@@ -620,6 +620,18 @@ void test_json_schema_bounds() {
     CHECK(!whole(R"({"type": "string", "minLength": 2, "maxLength": 4})", R"("a")"));
     CHECK(whole(R"({"type": "string", "minLength": 2, "maxLength": 4})", R"("abcd")"));
 
+    // Whitespace: room for a break and deep indentation, never an endless run.
+    const std::string obj = R"({"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "string"}}, "required": ["a", "b"]})";
+    CHECK(whole(obj, "{\n" + std::string(20, ' ') + "\"a\": 1,\r\n\t\"b\": \"x\"\n}\n"));
+    CHECK(whole(obj, std::string(24, ' ') + R"({"a":1,"b":"x"})"));
+    for (const std::string& start : {std::string(), std::string("{"), std::string("{\"a\":"), std::string("{\"a\":1,")}) {
+        auto g = brolm::Grammar::json_schema(obj);
+        CHECK(start.empty() || g.accept(start));
+        CHECK(g.accept(std::string(24, '\n')));
+        CHECK(!g.can_accept(" "));
+    }
+    CHECK(!brolm::Grammar::json_value().can_accept(std::string(25, ' ')));
+
     // Long bounds: well past the matcher's 64-deep call stack, and fast to compile.
     const std::string long_str = R"({"type": "string", "maxLength": 400})";
     const auto t0 = std::chrono::steady_clock::now();
