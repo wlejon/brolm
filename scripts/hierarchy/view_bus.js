@@ -263,6 +263,8 @@ function spawnLiveDesktop(apps, opts) {
   }
 
   // Wait for all live BRO_CONTROL sockets to come online and answer `view`
+  const hasNativeCtl = !!(globalThis.__host && typeof globalThis.__host.connectControl === 'function');
+  const clients = {};
   const deadline = Date.now() + (o.startupTimeoutMs || 12000);
   const ready = new Set();
   while (ready.size < apps.length && Date.now() < deadline) {
@@ -270,31 +272,85 @@ function spawnLiveDesktop(apps, opts) {
       if (ready.has(app)) continue;
       if (!fs.existsSync(socks[app])) continue;
       try {
-        const v = cp.execFileSync(ctlBin, ['-S', socks[app], 'view'], { encoding: 'utf-8' });
-        if (v && v.indexOf('@view') >= 0) ready.add(app);
-      } catch (e) { /* socket still binding */ }
+        if (hasNativeCtl) {
+          if (!clients[app]) clients[app] = globalThis.__host.connectControl(socks[app]);
+          if (clients[app]) {
+            const v = String(clients[app].call('view') || '');
+            if (v.indexOf('@view') >= 0) ready.add(app);
+          }
+        } else {
+          const v = cp.execFileSync(ctlBin, ['-S', socks[app], 'view'], { encoding: 'utf-8' });
+          if (v && v.indexOf('@view') >= 0) ready.add(app);
+        }
+      } catch (e) {
+        if (clients[app]) { try { clients[app].close(); } catch (_) {} clients[app] = null; }
+      }
     }
-    if (ready.size < apps.length) sleepMsSync(40);
+    if (ready.size < apps.length) sleepMsSync(25);
   }
   if (ready.size < apps.length) {
     const missing = apps.filter(a => !ready.has(a));
-    for (const app of apps) { try { procs[app].kill('SIGKILL'); } catch (e) {} }
+    for (const app of apps) {
+      if (clients[app]) { try { clients[app].close(); } catch (e) {} }
+      try { procs[app].kill('SIGKILL'); } catch (e) {}
+    }
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch (e) {}
     throw new Error('spawnLiveDesktop timed out waiting for: ' + missing.join(', '));
+  }
+
+  function ensureClient(app) {
+    if (!hasNativeCtl) return null;
+    if (!clients[app]) clients[app] = globalThis.__host.connectControl(socks[app]);
+    return clients[app];
   }
 
   function execCtl(app, argv) {
     const sock = socks[app];
     if (!sock) throw new Error('unknown live app: ' + app);
+    if (hasNativeCtl) {
+      let c = ensureClient(app);
+      if (c) {
+        try {
+          const out = String(c.call(argv) || '').trim();
+          return out || '@view =';
+        } catch (e) {
+          try { c.close(); } catch (_) {}
+          clients[app] = null;
+          c = ensureClient(app);
+          if (c) {
+            const out = String(c.call(argv) || '').trim();
+            return out || '@view =';
+          }
+        }
+      }
+    }
     const res = cp.spawnSync(ctlBin, ['-S', sock].concat(argv), { encoding: 'utf-8' });
     const out = String(res.stdout || '').trim();
     const err = String(res.stderr || '').trim();
     return out || err || '@view =';
   }
 
+  function batchCtl(appList, argvList) {
+    if (hasNativeCtl && typeof globalThis.__host.batchControl === 'function') {
+      const cList = appList.map(a => ensureClient(a));
+      const replies = globalThis.__host.batchControl(cList, argvList);
+      const out = [];
+      for (let i = 0; i < appList.length; i++) {
+        const s = String((replies && replies[i]) || '').trim();
+        out.push(s || '@view =');
+      }
+      return out;
+    }
+    return appList.map((a, i) => execCtl(a, argvList[i]));
+  }
+
   return {
     apps: apps.slice(),
     socks,
+    clients,
+    hasNativeCtl,
+    execCtl,
+    batch: batchCtl,
     view(app) {
       return execCtl(app, ['view']);
     },
@@ -306,6 +362,7 @@ function spawnLiveDesktop(apps, opts) {
     },
     shutdown() {
       for (const app of apps) {
+        if (clients[app]) { try { clients[app].close(); } catch (e) {} }
         try { procs[app].kill('SIGKILL'); } catch (e) {}
       }
       sleepMsSync(30);
