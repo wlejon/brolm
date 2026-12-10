@@ -638,7 +638,11 @@ void test_json_schema_bounds() {
     CHECK(whole(long_str, "\"" + std::string(400, 'x') + "\""));
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     std::printf("  maxLength 400: compiled and matched in %lld ms\n", static_cast<long long>(ms));
+    // A wall-clock bound only means something in an optimized, uninstrumented
+    // build; the coverage build is -O0 with a counter on every edge.
+#if defined(NDEBUG) && !defined(BROLM_COVERAGE_BUILD)
     CHECK(ms < 500);
+#endif
     CHECK(whole(long_str, "\"" + std::string(300, 'x') + "\""));
     CHECK(!whole(long_str, "\"" + std::string(401, 'x') + "\""));
     std::string hundred = "[";
