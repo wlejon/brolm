@@ -3,6 +3,7 @@
 // and Qwen4-35B-A3B projection cache (`teacher_init.safetensors`, `--reuse-init`).
 
 #include "distill_copy_head.h"
+#include "distill_slivers_init.h"
 #include "distill_slivers_jsonl.h"
 
 #include "brolm/detail/compute.h"
@@ -110,6 +111,7 @@ void train_one_sliver(const std::string& name,
                       const std::vector<sliver_data::PackedSample>& tr_pack,
                       const std::vector<sliver_data::Sample>& va_raw,
                       const std::vector<uint8_t>& is_entity_oov,
+                      const std::string& init_from_dir,
                       uint64_t seed) {
     const auto t0 = clk::now();
     uint64_t rng = seed;
@@ -152,6 +154,10 @@ void train_one_sliver(const std::string& name,
         w_rg = bt::Tensor::zeros_on(dev, 1, Dc, bt::Dtype::FP32);
         w_align = bt::Tensor::zeros_on(dev, 1, 1, bt::Dtype::FP32);
     }
+    sliver_init::try_load_warm_start(
+        init_from_dir, name, dev, D, I, Lcnt, V_short, ple_buckets, Dc, use_copy, shortlist_ids,
+        tok_embed, ple_table, L, final_g, w_head,
+        w_cq, w_ck, w_ck_prev, w_cg, b_cg, w_cs, b_cs, copy_ind, w_rg, w_align);
 
     struct Slot { bt::Tensor *w, *g, *m, *v; bool decay; };
     std::vector<Slot> slots;
@@ -256,6 +262,20 @@ void train_one_sliver(const std::string& name,
             act_ns.reserve(static_cast<std::size_t>(eff_B) * 32);
             act_tgts.reserve(static_cast<std::size_t>(eff_B) * 32);
 
+            auto is_sim_oov_tok = [&](int32_t vid, uint64_t oov_salt) -> bool {
+                const int32_t sidx = (vid >= 0 && vid < V) ? vocab_to_short[static_cast<std::size_t>(vid)] : -1;
+                if (sidx < 0) return true;
+                if (!use_copy || is_entity_oov.empty() || vid < 0 || vid >= V) return false;
+                const int32_t peer_sidx = (sidx < V_short) ? alt_short[static_cast<std::size_t>(sidx)] : -1;
+                const int32_t peer_vid = (peer_sidx >= 0) ? shortlist_ids[static_cast<std::size_t>(peer_sidx)] : -1;
+                const bool ent = (is_entity_oov[static_cast<std::size_t>(vid)] != 0) ||
+                                 (peer_vid >= 0 && peer_vid < V && is_entity_oov[static_cast<std::size_t>(peer_vid)] != 0);
+                if (!ent) return false;
+                const int32_t canon = (peer_vid >= 0) ? std::min(vid, peer_vid) : vid;
+                uint64_t oov_k = oov_salt ^ static_cast<uint64_t>(static_cast<uint32_t>(canon));
+                return (splitmix64(oov_k) & 1ULL) == 0ULL;
+            };
+
             for (int b = 0; b < eff_B; ++b) {
                 const auto& ps = tr_pack[static_cast<std::size_t>(perm[(static_cast<std::size_t>(bi) * eff_B + b) % tr_pack.size()])];
                 const int seqL = static_cast<int>(ps.ids.size());
@@ -269,11 +289,7 @@ void train_one_sliver(const std::string& name,
                     const int32_t raw_sidx = (cur >= 0 && cur < V) ? vocab_to_short[static_cast<std::size_t>(cur)] : -1;
                     sl_raw_h[static_cast<std::size_t>(r)] = raw_sidx;
                     sl_idx_h[static_cast<std::size_t>(r)] = (raw_sidx >= 0) ? raw_sidx : 0;
-                    uint64_t oov_k = oov_salt ^ static_cast<uint64_t>(static_cast<uint32_t>(cur));
-                    const bool sim_oov = (raw_sidx < 0) ||
-                        (use_copy && cur >= 0 && cur < V && !is_entity_oov.empty() &&
-                         is_entity_oov[static_cast<std::size_t>(cur)] && ((splitmix64(oov_k) & 1ULL) == 0ULL));
-                    zero_tok_h[static_cast<std::size_t>(r)] = sim_oov ? 1 : 0;
+                    zero_tok_h[static_cast<std::size_t>(r)] = is_sim_oov_tok(cur, oov_salt) ? 1 : 0;
                     const auto [hb0, hb1] = brolm::hf::reflex_ple_hash(prev, cur, ple_buckets);
                     b0_h[static_cast<std::size_t>(r)] = hb0;
                     b1_h[static_cast<std::size_t>(r)] = hb1;
@@ -301,19 +317,23 @@ void train_one_sliver(const std::string& name,
             const int K_act = static_cast<int>(act_rows.size());
             if (K_act == 0) continue;
 
-            std::vector<float> p_act_h(static_cast<std::size_t>(K_act) * V_short, 0.0f);
-            for (int k = 0; k < K_act; ++k) {
-                float* row = p_act_h.data() + static_cast<std::size_t>(k) * V_short;
-                const int32_t ns = act_tgts[static_cast<std::size_t>(k)].first;
-                const auto* soft = act_tgts[static_cast<std::size_t>(k)].second;
-                if (soft) {
-                    row[ns] += 0.85f;
-                    for (const auto& [tid, tp] : *soft) row[tid] += 0.15f * tp;
-                } else {
-                    const float ls = 0.02f / static_cast<float>(V_short);
-                    for (int vv = 0; vv < V_short; ++vv) row[vv] = ls;
-                    row[ns] += 0.98f;
+            bt::Tensor p_act_d;
+            if (!use_copy) {
+                std::vector<float> p_act_h(static_cast<std::size_t>(K_act) * V_short, 0.0f);
+                for (int k = 0; k < K_act; ++k) {
+                    float* row = p_act_h.data() + static_cast<std::size_t>(k) * V_short;
+                    const int32_t ns = act_tgts[static_cast<std::size_t>(k)].first;
+                    const auto* soft = act_tgts[static_cast<std::size_t>(k)].second;
+                    if (soft) {
+                        row[ns] += 0.85f;
+                        for (const auto& [tid, tp] : *soft) row[tid] += 0.15f * tp;
+                    } else {
+                        const float ls = 0.02f / static_cast<float>(V_short);
+                        for (int vv = 0; vv < V_short; ++vv) row[vv] = ls;
+                        row[ns] += 0.98f;
+                    }
                 }
+                p_act_d = bt::Tensor::from_host_on(dev, p_act_h.data(), K_act, V_short);
             }
 
             bt::Tensor cu_d = bt::Tensor::empty_on(dev, eff_B + 1, 1, bt::Dtype::INT32);
@@ -329,7 +349,6 @@ void train_one_sliver(const std::string& name,
             b1_d.copy_from_host_raw(b1_h.data(), b1_h.size() * 4);
             bt::Tensor act_idx_d = bt::Tensor::empty_on(dev, K_act, 1, bt::Dtype::INT32);
             act_idx_d.copy_from_host_raw(act_rows.data(), act_rows.size() * 4);
-            bt::Tensor p_act_d = bt::Tensor::from_host_on(dev, p_act_h.data(), K_act, V_short);
 
             // Forward
             std::vector<bt::Tensor> u_in(Lcnt + 1), u_mid(Lcnt), x1(Lcnt), q_raw(Lcnt), k_raw(Lcnt), q(Lcnt), k(Lcnt), v(Lcnt), attn(Lcnt), x2(Lcnt), gu(Lcnt), mlp(Lcnt);
@@ -587,6 +606,7 @@ int run(int argc, char** argv) {
     std::string out_dir = "/home/j/projects/brolm/weights/hierarchy";
     std::string models_csv = "l1_act:4,l1_critic:4,l1_observe:6,l2_skill:6,l3_meta:8";
     std::string oov_ids_path;
+    std::string init_from_dir;
     int Lcnt = 6, D = 512, I = 1536, heads = 8, V_short = 16384, ple_buckets = 16384, seq_T = 512;
     int epochs = 22, batch_size = 16, anchor_samples = 16;
     float lr_max = 1.2e-3f;
@@ -614,6 +634,7 @@ int run(int argc, char** argv) {
         else if (a == "--lr") lr_max = std::stof(next());
         else if (a == "--reuse-init") reuse_init = true;
         else if (a == "--oov-ids") oov_ids_path = next();
+        else if (a == "--init-from") init_from_dir = next();
         else throw std::runtime_error("unknown option " + a);
     }
 
@@ -654,11 +675,35 @@ int run(int argc, char** argv) {
     }
 
     const fs::path cache_p = fs::path(out_dir) / "teacher_init.safetensors";
+    const fs::path warm_p = (!init_from_dir.empty() && !tasks.empty())
+                                ? (fs::path(init_from_dir) / tasks[0].name / "model.safetensors")
+                                : fs::path{};
     std::vector<int32_t> shortlist_ids, vocab_to_short;
     bt::Device dev = bt::default_device();
     bt::Tensor init_tok_emb, init_head;
 
-    if (reuse_init && fs::exists(cache_p)) {
+    if (!warm_p.empty() && fs::exists(warm_p)) {
+        st::File wf = st::File::open(warm_p.string());
+        const auto* slv = wf.find("shortlist_ids");
+        const auto* emv = wf.find("tok_embed.weight");
+        const auto* hdv = wf.find("lm_head_short.weight");
+        if (slv && emv && hdv && static_cast<std::size_t>(emv->numel()) == static_cast<std::size_t>(slv->numel()) * static_cast<std::size_t>(D)) {
+            V_short = static_cast<int>(slv->numel());
+            shortlist_ids.resize(static_cast<std::size_t>(V_short));
+            std::memcpy(shortlist_ids.data(), slv->data, shortlist_ids.size() * 4);
+            vocab_to_short.assign(static_cast<std::size_t>(V), -1);
+            for (int i = 0; i < V_short; ++i) vocab_to_short[static_cast<std::size_t>(shortlist_ids[static_cast<std::size_t>(i)])] = i;
+            const auto eh = sliver_init::view_to_f32(*emv);
+            const auto hh = sliver_init::view_to_f32(*hdv);
+            init_tok_emb = bt::Tensor::from_host_on(dev, eh.data(), V_short, D);
+            init_head = bt::Tensor::from_host_on(dev, hh.data(), V_short, D);
+            reuse_init = true;
+            std::printf("[distill-slivers] reused shortlist & base embeddings from %s (%d shortlist, D=%d) in %.2fs\n",
+                        warm_p.c_str(), V_short, D, sec_since(t_all));
+        } else {
+            sliver_data::build_shared_shortlist(tok, V, V_short, eos_id, all_ds, shortlist_ids, vocab_to_short);
+        }
+    } else if (reuse_init && fs::exists(cache_p)) {
         st::File cf = st::File::open(cache_p.string());
         const auto& slv = cf.get("shortlist_ids");
         const auto& emv = cf.get("init_tok_emb");
@@ -888,7 +933,7 @@ int run(int argc, char** argv) {
                          D, I, mt.layers, heads, hd, ple_buckets, seq_T,
                          mt.use_copy, epochs, batch_size, lr_max,
                          shortlist_ids, vocab_to_short, alt_short, init_tok_emb, init_head,
-                         mt.tr_pack, mt.va_raw, is_entity_oov, 0x900100ULL + ti * 1337ULL);
+                         mt.tr_pack, mt.va_raw, is_entity_oov, init_from_dir, 0x900100ULL + ti * 1337ULL);
     }
     std::printf("[distill-slivers] ALL %zu slivers distilled in %.1fs!\n", tasks.size(), sec_since(t_all));
     return 0;

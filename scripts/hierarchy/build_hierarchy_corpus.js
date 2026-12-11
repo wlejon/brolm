@@ -123,6 +123,23 @@ const TRAIN_SYMS = [
   ['check mark', 'U+2713', '✓'],
   ['infinity', 'U+221E', '∞'],
   ['not equal to', 'U+2260', '≠'],
+  // Multi-subword single-word symbols (disjoint from FORBIDDEN) so l3_meta never learns a 1-token shortcut
+  ['omicron', 'U+03BF', 'ο'],
+  ['upsilon', 'U+03C5', 'υ'],
+  ['iota', 'U+03B9', 'ι'],
+  ['pilcrow', 'U+00B6', '¶'],
+  ['lozenge', 'U+25CA', '◊'],
+  ['dagger', 'U+2020', '†'],
+  ['bullet', 'U+2022', '•'],
+  ['tilde', 'U+007E', '~'],
+  ['caret', 'U+2038', '‸'],
+  ['macron', 'U+00AF', '¯'],
+  ['cedilla', 'U+00B8', '¸'],
+  ['diaeresis', 'U+00A8', '¨'],
+  ['ampersand', 'U+0026', '&'],
+  ['asterisk', 'U+002A', '*'],
+  ['trademark', 'U+2122', '™'],
+  ['per mille', 'U+2030', '‰'],
 ];
 
 const obsTr = [], obsVa = [];
@@ -221,15 +238,19 @@ function makeEditorView(txt, variant) {
   return base;
 }
 
-// 1A. Calculator Scientific & Programmer copy curriculum (260 diverse expressions!)
-for (let i = 0; i < 260; i++) {
-  const isVal = i >= 248;
+// 1A. Calculator Scientific & Programmer copy curriculum (280 diverse expressions + dirty prior history!)
+for (let i = 0; i < 280; i++) {
+  const isVal = i >= 266;
   const { expr, val, hex, dec } = randExprAndVal();
+  const prior = randExprAndVal();
+  const dirtyStart = ((i & 2) !== 0)
+    ? makeCalcSciView(prior.expr, prior.val).replace('1 in history', (2 + rInt(6)) + ' in history')
+    : calcInitV;
   if (i % 2 === 0) {
     const task = 'Evaluate ' + expr + ' in Scientific mode';
     const doneV = makeCalcSciView(expr, val);
     addObs('calculator', doneV, 'Read computed answer', { primary: val, secondary: '1 in history', items: [], mode: 'Scientific' }, isVal);
-    addSkill('calculator', calcInitV, [], task, { kind: 'act', op: 'click', target: 'Scientific', val: '', query: '' }, isVal);
+    addSkill('calculator', dirtyStart, [], task, { kind: 'act', op: 'click', target: 'Scientific', val: '', query: '' }, isVal);
     addSkill('calculator', calcSciV.replace(/Expression="[^"]*"/, 'Expression=""'), ['1: click "Scientific" -> ok'], task,
       { kind: 'act', op: 'set', target: 'Expression', val: expr, query: '' }, isVal);
     addSkill('calculator', calcSciV.replace(/Expression="[^"]*"/, 'Expression="' + expr + '"'),
@@ -242,7 +263,7 @@ for (let i = 0; i < 260; i++) {
     const task = 'Evaluate ' + expr + ' in Programmer mode';
     const doneV = makeCalcProgView(expr, val, hex);
     addObs('calculator', doneV, 'Read programmer hex', { primary: hex, secondary: dec, items: [], mode: 'Programmer' }, isVal);
-    addSkill('calculator', calcInitV, [], task, { kind: 'act', op: 'click', target: 'Programmer', val: '', query: '' }, isVal);
+    addSkill('calculator', dirtyStart, [], task, { kind: 'act', op: 'click', target: 'Programmer', val: '', query: '' }, isVal);
     addSkill('calculator', calcProgV.replace(/Expression="[^"]*"/, 'Expression=""'), ['1: click "Programmer" -> ok'], task,
       { kind: 'act', op: 'set', target: 'Expression', val: expr, query: '' }, isVal);
     addSkill('calculator', calcProgV.replace(/Expression="[^"]*"/, 'Expression="' + expr + '"'),
@@ -292,15 +313,19 @@ for (let i = 0; i < 208; i++) {
   const ret = BASE_CITIES[i % BASE_CITIES.length];
   const rosterBefore = BASE_CITIES.slice();
   const rosterAdded = BASE_CITIES.concat([req]);
+  const rosterSabotaged = BASE_CITIES.filter(c => c !== ret).concat([req, ret]);
   const rosterFinal = rosterAdded.filter(c => c !== ret);
   const vBefore = makeClockView(rosterBefore);
   const vAdded = makeClockView(rosterAdded, i % 2 === 0 ? 'Added ' + req : '');
+  const vSab = makeClockView(rosterSabotaged, i % 2 === 0 ? 'Added ' + ret : '');
   const vFinal = makeClockView(rosterFinal);
 
   addObs('clock', vBefore, 'Read world cities', { primary: '3 world cities', secondary: 'World', items: rosterBefore, mode: 'World' }, isVal);
   addObs('clock', vAdded, 'Read world cities', { primary: '4 world cities', secondary: 'World', items: rosterAdded, mode: 'World' }, isVal);
+  addObs('clock', vSab, 'Read world cities', { primary: '4 world cities', secondary: 'World', items: rosterSabotaged, mode: 'World' }, isVal);
   addObs('clock', vFinal, 'Read world cities', { primary: '3 world cities', secondary: 'World', items: rosterFinal, mode: 'World' }, isVal);
   addSkill('clock', vBefore, [], 'Inspect world cities', { kind: 'done', op: 'none', target: '', val: '', query: 'Read world cities' }, isVal);
+  addSkill('clock', i % 2 === 0 ? vSab : vAdded, [], 'Inspect world cities', { kind: 'done', op: 'none', target: '', val: '', query: 'Read world cities' }, isVal);
 
   const addTask = 'Add ' + req + ' to world cities';
   const dlgOpen = 'WIN: helm.clock "World — Clocks"\nDLG: "Add World City"\nACTIVE: "World 3"\nFIELDS: Search city, country, or timezone…=""\nBTNS: "Cancel" | "Add" | "Add City…" | "World 3"';
@@ -315,14 +340,14 @@ for (let i = 0; i < 208; i++) {
     { kind: 'done', op: 'none', target: '', val: '', query: 'Read world cities' }, isVal);
 
   const remTask = 'Remove ' + ret + ' from world cities';
-  addSkill('clock', vAdded, [], remTask, { kind: 'act', op: 'click', target: 'Remove ' + ret, val: '', query: '' }, isVal);
+  addSkill('clock', i % 2 === 0 ? vSab : vAdded, [], remTask, { kind: 'act', op: 'click', target: 'Remove ' + ret, val: '', query: '' }, isVal);
   addSkill('clock', vFinal, ['1: click "Remove ' + ret + '" -> ok'], remTask,
     { kind: 'done', op: 'none', target: '', val: '', query: 'Read world cities' }, isVal);
 }
 
-// 1D. Charmap lookup copy curriculum (192 samples)
-for (let i = 0; i < 192; i++) {
-  const isVal = i >= 180;
+// 1D. Charmap lookup copy curriculum (240 samples covering all multi-subword symbols!)
+for (let i = 0; i < 240; i++) {
+  const isVal = i >= 226;
   const [sym, cp, ch] = TRAIN_SYMS[i % TRAIN_SYMS.length];
   const doneV = makeCharmapView(sym, cp, ch);
   const task = 'Lookup codepoint for ' + sym;
@@ -370,8 +395,11 @@ for (let i = 0; i < 240; i++) {
     const txt = 'Theme: ' + hx + ' (' + r + ')';
     const vW = makeEditorView(txt);
     const wTask = 'Write "' + txt + '"';
+    const startEdV = (i % 2 === 0) ? edInitV
+      : (i % 4 === 1 ? makeEditorView('ThemePolicy: fallback ' + randHex())
+        : makeEditorView("CardSpec: symbol 'alpha' | prog " + randExprAndVal().expr));
     addObs('texteditor', vW, 'Read editor text', { primary: txt, secondary: 'Ln 1, Col 24', items: [], mode: 'Editor' }, isVal);
-    addSkill('texteditor', edInitV, [], wTask, { kind: 'act', op: 'set', target: 'Editor', val: txt, query: '' }, isVal);
+    addSkill('texteditor', startEdV, [], wTask, { kind: 'act', op: 'set', target: 'Editor', val: txt, query: '' }, isVal);
     addSkill('texteditor', vW, ['1: set "Editor" "' + txt + '" -> ok'], wTask,
       { kind: 'done', op: 'none', target: '', val: '', query: 'Read editor text' }, isVal);
   } else if (kind === 2) {
@@ -381,9 +409,12 @@ for (let i = 0; i < 240; i++) {
     const vW = makeEditorView(txt, 0);
     const vWrap = makeEditorView(txt, 2);
     const wTask = 'Write "' + txt + '" and toggle Word Wrap';
+    const startEdV = (i % 2 === 0) ? edInitV
+      : (i % 4 === 1 ? makeEditorView('ThemePolicy: fallback ' + randHex())
+        : makeEditorView("CardSpec: symbol 'alpha' | prog " + randExprAndVal().expr));
     addObs('texteditor', vWrap, 'Read editor text', { primary: txt, secondary: 'Ln 1, Col ' + (txt.length + 1), items: [], mode: 'Editor' }, isVal);
     addObs('texteditor', vW, 'Read editor text', { primary: txt, secondary: 'Ln 1, Col ' + (txt.length + 1), items: [], mode: 'Editor' }, isVal);
-    addSkill('texteditor', edInitV, [], wTask, { kind: 'act', op: 'set', target: 'Editor', val: txt, query: '' }, isVal);
+    addSkill('texteditor', startEdV, [], wTask, { kind: 'act', op: 'set', target: 'Editor', val: txt, query: '' }, isVal);
     addSkill('texteditor', vW, ['1: set "Editor" "' + txt + '" -> ok'], wTask,
       { kind: 'act', op: 'click', target: 'Word Wrap', val: '', query: '' }, isVal);
     addSkill('texteditor', vWrap, ['1: set "Editor" "' + txt + '" -> ok', '2: click "Word Wrap" -> ok'], wTask,
@@ -470,7 +501,7 @@ for (let i = 0; i < 210; i++) {
   addMeta(goal, [t0F, v1F, t2F, t3F, t4F], { check: 'done_fallback=' + hx2, passes: true, next: 'finish', app: 'none', task: '', outcome: 'fallback_applied', result: hx2 }, isVal);
 }
 
-// Family C: Live Workspace Roster Homeostasis (180 paired counterfactual twins = 360 episodes!)
+// Family C: Live Workspace Roster Homeostasis (180 4-way counterfactual twins: synced, both, retire_present, missing_req!)
 const GOAL_C = 'Reconcile the live clock world cities with the hub policy open in texteditor';
 for (let i = 0; i < 180; i++) {
   const isVal = i >= 170;
@@ -481,17 +512,17 @@ for (let i = 0; i < 180; i++) {
   addMeta(GOAL_C, [], { check: 'need_policy', passes: false, next: 'call', app: 'texteditor', task: 'Inspect open document', outcome: 'pending', result: '' }, isVal);
   addMeta(GOAL_C, [t0], { check: 'req=' + req + ' ret=' + ret, passes: false, next: 'call', app: 'clock', task: 'Inspect world cities', outcome: 'pending', result: '' }, isVal);
 
-  // Twin 1: Already synced (verify roster => PASS -> verified_clean)
+  // Twin 1: Already synced (verify roster => ROSTER_PASS -> verified_clean)
   const synced = BASE_CITIES.filter(c => c !== ret).concat([req]);
   const t1S = repLine(1, 'clock', 'Inspect world cities', '3 world cities', 'World', synced, 'World');
   addMeta(GOAL_C, [t0, t1S], { check: 'roster', passes: false, next: 'verify', app: 'none', task: req, outcome: 'pending', result: ret }, isVal);
   const v2S = 'T2 [verify] roster req="' + req + '" ret="' + ret + '" => ROSTER_PASS';
   addMeta(GOAL_C, [t0, t1S, v2S], { check: 'synced=' + req, passes: true, next: 'finish', app: 'none', task: '', outcome: 'verified_clean', result: req }, isVal);
 
-  // Twin 2: Drifted (verify roster => FAIL -> add req, remove ret -> repaired)
+  // Twin 2: Full drift (both missing req & retired present -> Add req -> Remove ret -> repaired)
   const t1D = repLine(1, 'clock', 'Inspect world cities', '3 world cities', 'World', BASE_CITIES, 'World');
   addMeta(GOAL_C, [t0, t1D], { check: 'roster', passes: false, next: 'verify', app: 'none', task: req, outcome: 'pending', result: ret }, isVal);
-  const v2D = 'T2 [verify] roster req="' + req + '" ret="' + ret + '" => ROSTER_FAIL';
+  const v2D = 'T2 [verify] roster req="' + req + '" ret="' + ret + '" => ROSTER_FAIL (both)';
   addMeta(GOAL_C, [t0, t1D, v2D], { check: 'missing=' + req, passes: false, next: 'call', app: 'clock', task: 'Add ' + req + ' to world cities', outcome: 'pending', result: '' }, isVal);
   const added = BASE_CITIES.concat([req]);
   const t3 = repLine(3, 'clock', 'Add ' + req + ' to world cities', '4 world cities', 'World', added, 'World');
@@ -499,11 +530,31 @@ for (let i = 0; i < 180; i++) {
   const finalR = added.filter(c => c !== ret);
   const t4 = repLine(4, 'clock', 'Remove ' + ret + ' from world cities', '3 world cities', 'World', finalR, 'World');
   addMeta(GOAL_C, [t0, t1D, v2D, t3, t4], { check: 'reconciled=' + req, passes: true, next: 'finish', app: 'none', task: '', outcome: 'repaired', result: req }, isVal);
+
+  // Twin 3: External sabotage (req ALREADY present, ret re-added -> ROSTER_FAIL (retire_present) -> Remove ret directly!)
+  const sabotaged = (i % 2 === 0) ? added : BASE_CITIES.filter(c => c !== ret).concat([req, ret]);
+  const t1Sab = repLine(1, 'clock', 'Inspect world cities', '4 world cities', 'World', sabotaged, 'World');
+  addMeta(GOAL_C, [t0, t1Sab], { check: 'roster', passes: false, next: 'verify', app: 'none', task: req, outcome: 'pending', result: ret }, isVal);
+  const v2Sab = 'T2 [verify] roster req="' + req + '" ret="' + ret + '" => ROSTER_FAIL (retire_present)';
+  addMeta(GOAL_C, [t0, t1Sab, v2Sab], { check: 'retire=' + ret, passes: false, next: 'call', app: 'clock', task: 'Remove ' + ret + ' from world cities', outcome: 'pending', result: '' }, isVal);
+  const t3Sab = repLine(3, 'clock', 'Remove ' + ret + ' from world cities', '3 world cities', 'World', synced, 'World');
+  addMeta(GOAL_C, [t0, t1Sab, v2Sab, t3Sab], { check: 'reconciled=' + req, passes: true, next: 'finish', app: 'none', task: '', outcome: 'repaired', result: req }, isVal);
+
+  // Twin 4: Missing-only drift (ret ALREADY retired, req missing -> ROSTER_FAIL (missing_req) -> Add req directly!)
+  if (i % 2 === 0) {
+    const onlyTwo = BASE_CITIES.filter(c => c !== ret);
+    const t1Miss = repLine(1, 'clock', 'Inspect world cities', '2 world cities', 'World', onlyTwo, 'World');
+    addMeta(GOAL_C, [t0, t1Miss], { check: 'roster', passes: false, next: 'verify', app: 'none', task: req, outcome: 'pending', result: ret }, isVal);
+    const v2Miss = 'T2 [verify] roster req="' + req + '" ret="' + ret + '" => ROSTER_FAIL (missing_req)';
+    addMeta(GOAL_C, [t0, t1Miss, v2Miss], { check: 'missing=' + req, passes: false, next: 'call', app: 'clock', task: 'Add ' + req + ' to world cities', outcome: 'pending', result: '' }, isVal);
+    const t3Miss = repLine(3, 'clock', 'Add ' + req + ' to world cities', '3 world cities', 'World', synced, 'World');
+    addMeta(GOAL_C, [t0, t1Miss, v2Miss, t3Miss], { check: 'reconciled=' + req, passes: true, next: 'finish', app: 'none', task: '', outcome: 'repaired', result: req }, isVal);
+  }
 }
 
-// Family D: 3-App Instrument Synthesis (256 episodes: charmap + calculator Programmer -> texteditor!)
-for (let i = 0; i < 256; i++) {
-  const isVal = i >= 244;
+// Family D: 3-App Instrument Synthesis (300 episodes: charmap + calculator Programmer -> texteditor!)
+for (let i = 0; i < 300; i++) {
+  const isVal = i >= 286;
   const [sym, cp] = TRAIN_SYMS[i % TRAIN_SYMS.length];
   const { expr, hex, dec } = randExprAndVal();
   const goal = "Build a spec card in texteditor for symbol '" + sym + "' and Programmer expression " + expr + " as 'Glyph: <CODEPOINT> | Hex: <HEX>'";
@@ -656,6 +707,28 @@ for (const grp of actGroups) {
     }
   }
 }
+// Paired fresh calcInitV Scientific-vs-Programmer contrast (80 pairs = 160 rows).
+// Appended after the main RNG stream so existing shortlist coverage stays invariant for --init-from warm-starts.
+for (let i = 0; i < 80; i++) {
+  let expr = '';
+  for (;;) {
+    let val = 0;
+    if (i % 2 === 0) {
+      const d = 3 + rInt(14), q = 6 + rInt(26), c = 5 + rInt(60);
+      expr = '(' + (d * q) + '/' + d + ')+' + c; val = q + c;
+    } else {
+      const a = 11 + rInt(29), b = 4 + rInt(13), c = 7 + rInt(40);
+      expr = '(' + a + '*' + b + ')-' + c; val = a * b - c;
+    }
+    const sv = String(val), hx = 'HEX ' + val.toString(16).toUpperCase();
+    if (!FORBIDDEN.has(expr) && !FORBIDDEN.has(sv) && !FORBIDDEN.has(hx)) break;
+  }
+  addSkill('calculator', calcInitV, [], 'Evaluate ' + expr + ' in Scientific mode',
+    { kind: 'act', op: 'click', target: 'Scientific', val: '', query: '' }, false);
+  addSkill('calculator', calcInitV, [], 'Evaluate ' + expr + ' in Programmer mode',
+    { kind: 'act', op: 'click', target: 'Programmer', val: '', query: '' }, false);
+}
+
 appendJsonl('l1_act', actTr, []);
 
 appendJsonl('l1_observe', obsTr, obsVa);
@@ -663,15 +736,23 @@ appendJsonl('l2_skill', skTr, skVa);
 appendJsonl('l3_meta', metaTr, metaVa);
 appendJsonl('flat_8l', flatTr, flatVa);
 
-// Emit open-world entity strings so distill_slivers simulates tok_embed=0 strictly on entity tokens
+// Emit strictly proper-noun city & Greek/symbol words (excluding all JSON schema keys & UI words)
+// so distill_slivers simulates tok_embed=0 cleanly without perturbing schema/UI tokens.
+const OOV_STOP = new Set([
+  'check', 'passes', 'next', 'app', 'task', 'outcome', 'result', 'kind', 'op', 'target', 'val', 'query',
+  'primary', 'secondary', 'items', 'mode', 'match', 'verdict', 'code', 'call', 'verify', 'finish', 'act', 'done',
+  'none', 'repaired', 'synthesized', 'pending', 'roster', 'gte', 'eq',
+  'arrow', 'leftwards', 'rightwards', 'left', 'right', 'up', 'down', 'north', 'south', 'east', 'west',
+  'sign', 'mark', 'star', 'black', 'equal', 'not', 'per', 'mille', 'plus', 'minus', 'section', 'degree',
+  'copyright', 'infinity', 'ampersand', 'asterisk', 'trademark', 'bullet', 'tilde', 'caret',
+  'new', 'san', 'los', 'las', 'salt', 'lake', 'city', 'kansas', 'saint', 'united', 'states', 'world',
+]);
 const entitySet = new Set();
 const addEntityParts = s => {
-  entitySet.add(s);
-  entitySet.add(' ' + s);
   for (const part of s.split(/\s+/)) {
-    if (part.length >= 2) {
-      entitySet.add(part);
-      entitySet.add(' ' + part);
+    const w = part.trim();
+    if (/^[A-Za-z]{4,}$/.test(w) && !OOV_STOP.has(w.toLowerCase())) {
+      entitySet.add(w);
     }
   }
 };

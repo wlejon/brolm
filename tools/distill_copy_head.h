@@ -61,7 +61,8 @@ inline CopyStepResult copy_head_forward_backward(
     float inv_scale_batch = 1.0f,
     const std::vector<float>& w_rg = {},
     float w_align = 0.0f,
-    int num_threads = 0) {
+    int num_threads = 0,
+    const std::vector<uint8_t>& force_copy_only = {}) {
 
     CopyStepResult out;
     out.dZ_act.assign(static_cast<std::size_t>(K_act) * V_short, 0.0f);
@@ -225,7 +226,8 @@ inline CopyStepResult copy_head_forward_backward(
             const double g_tot_logit = static_cast<double>(gc_act[static_cast<std::size_t>(k)] + b_cg) + wrg_dot + static_cast<double>(w_align) * c_align;
             const double g_raw = 1.0 / (1.0 + std::exp(-g_tot_logit));
             const double g = (valid_cnt > 0) ? g_raw : 0.0;
-            const double pv_ns = std::exp(static_cast<double>(zk[ns]) - vmax) * inv_vsum;
+            const bool fcopy = (k < static_cast<int>(force_copy_only.size()) && force_copy_only[static_cast<std::size_t>(k)] != 0);
+            const double pv_ns = fcopy ? 0.0 : (std::exp(static_cast<double>(zk[ns]) - vmax) * inv_vsum);
             const double p_tot_ns = (1.0 - g) * pv_ns + g * p_copy_ns;
             const double P = p_tot_ns + 1e-12;
 

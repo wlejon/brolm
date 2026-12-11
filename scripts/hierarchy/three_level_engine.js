@@ -7,6 +7,7 @@
 'use strict';
 
 const vb = require('/home/j/projects/brolm/scripts/hierarchy/view_bus.js');
+const vi = require('/home/j/projects/brolm/scripts/hierarchy/verified_invariants.js');
 
 const APPS_ENUM = ['calculator', 'charmap', 'clock', 'colorpicker', 'texteditor', 'none'];
 const OUTCOMES_ENUM = ['repaired', 'verified_clean', 'fallback_applied', 'synthesized', 'pending'];
@@ -368,43 +369,16 @@ function runLevel2Skill(models, grammars, bus, app, taskText, opts) {
 // ── Level 3: Deliberative Cross-Window Synthesis Meta-Loop ───────────────────
 
 // App-blind neuro-symbolic predicate verifier invoked by L3 via next === 'verify'.
-// Operates strictly on L3's own copied literals (lhs=task, rhs=result) and the last report's obs.items.
-function evalSymbolicVerify(turnIdx, opName, lhs, rhs, reports) {
-  const op = String(opName || '').trim().toLowerCase();
-  const a = String(lhs || '').trim();
-  const b = String(rhs || '').trim();
-  if (op === 'eq') {
-    const ok = a === b;
-    return { ok, line: 'T' + turnIdx + ' [verify] eq "' + a + '" == "' + b + '" => ' + (ok ? 'EQ_PASS' : 'EQ_FAIL') };
-  }
-  if (op === 'gte') {
-    const na = parseFloat(a);
-    const nb = parseFloat(b);
-    const ok = Number.isFinite(na) && Number.isFinite(nb) && na >= nb;
-    return { ok, line: 'T' + turnIdx + ' [verify] gte "' + a + '" >= "' + b + '" => ' + (ok ? 'GTE_PASS' : 'GTE_FAIL') };
-  }
-  if (op === 'roster') {
-    let items = [];
-    for (let i = reports.length - 1; i >= 0; i--) {
-      if (reports[i] && reports[i].obs && Array.isArray(reports[i].obs.items) && reports[i].obs.items.length) {
-        items = reports[i].obs.items;
-        break;
-      }
-    }
-    const norm = items.map(x => String(x).trim().toLowerCase());
-    const reqLow = a.toLowerCase();
-    const retLow = b.toLowerCase();
-    const hasReq = reqLow.length > 0 && norm.some(x => x === reqLow || x.indexOf(reqLow + ',') === 0);
-    const hasRet = retLow.length > 0 && norm.some(x => x === retLow || x.indexOf(retLow + ',') === 0);
-    const ok = hasReq && !hasRet;
-    return { ok, line: 'T' + turnIdx + ' [verify] roster req="' + a + '" ret="' + b + '" => ' + (ok ? 'ROSTER_PASS' : 'ROSTER_FAIL') };
-  }
-  return { ok: false, line: 'T' + turnIdx + ' [verify] ' + op + ' "' + a + '" "' + b + '" => FAIL' };
+// Backed by Brass's in-process bitvector SMT solver (`bro.lm.createVerifiedValidator`) via verified_invariants.js.
+function evalSymbolicVerify(turnIdx, opName, lhs, rhs, reports, invSuite) {
+  const suite = invSuite || vi.createInvariantSuite(null);
+  return suite.verifyPredicate(turnIdx, opName, lhs, rhs, reports);
 }
 
 function runLevel3Meta(lm, models, bus, metaGoal, opts) {
   const o = opts || {};
   const maxTurns = o.maxTurns || 8;
+  const inv = o.invariantSuite || vi.createInvariantSuite(lm);
   const grammars = {
     l1_act: buildL1ActGrammar(lm),
     l1_critic: buildL1CriticGrammar(lm),
@@ -438,15 +412,25 @@ function runLevel3Meta(lm, models, bus, metaGoal, opts) {
     trace.push({ level: 3, gear: 'l3_meta', turn, ms: mRes.ms, margin: mRes.margin, prefixHit: mRes.prefixHit, out });
 
     if (out.next === 'verify') {
-      const vr = evalSymbolicVerify(turn, out.check, out.task, out.result, reports);
+      const vr = evalSymbolicVerify(turn, out.check, out.task, out.result, reports, inv);
       reportLines.push(vr.line);
       trace.push({ level: 3, gear: 'symbolic_verify', turn, op: out.check, lhs: out.task, rhs: out.result, ok: vr.ok, line: vr.line });
       continue;
     }
 
     if (out.next === 'finish' || out.app === 'none') {
+      const chk = inv.checkFinishInvariant(turn, metaGoal, out, reports);
+      if (!chk.allowFinish && turn + 1 < maxTurns && out.next === 'finish') {
+        reportLines.push(chk.feedbackLine);
+        trace.push({ level: 3, gear: 'smt_guard', turn, action: 'block_finish', line: chk.feedbackLine });
+        continue;
+      }
+      const finalOutcome = chk.repairedOutcome || out.outcome;
+      if (chk.repairedOutcome) {
+        trace.push({ level: 3, gear: 'smt_guard', turn, action: 'repair_outcome', from: out.outcome, to: chk.repairedOutcome });
+      }
       return {
-        outcome: out.outcome,
+        outcome: finalOutcome,
         result: out.result,
         check: out.check,
         passes: out.passes,
@@ -455,6 +439,9 @@ function runLevel3Meta(lm, models, bus, metaGoal, opts) {
         totalMs,
         totalCalls,
         totalRetries,
+        smtChecks: inv.stats.smtChecks,
+        smtBlocks: inv.stats.smtBlocks,
+        smtRepairs: inv.stats.smtRepairs,
         trace,
       };
     }
@@ -487,6 +474,9 @@ function runLevel3Meta(lm, models, bus, metaGoal, opts) {
     totalMs,
     totalCalls,
     totalRetries,
+    smtChecks: inv.stats.smtChecks,
+    smtBlocks: inv.stats.smtBlocks,
+    smtRepairs: inv.stats.smtRepairs,
     trace,
   };
 }

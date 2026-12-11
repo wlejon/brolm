@@ -269,7 +269,7 @@ function runAppHarvest() {
       if (i === 0 && res) templates.calculator.sciDone = res.endView;
     });
 
-    const progExprs = ['14*6+11', '88/4+19', '31*5-12', '200/8+17', '16*9-14', '52*3+10'];
+    const progExprs = ['14*6+11', '(72/6)+19', '31*5-12', '(14*8)-17', '200/8+17', '(108/9)+23'];
     progExprs.forEach((ex, i) => {
       resetUI();
       const res = runSkillTrajectory(

@@ -149,7 +149,8 @@ function createClockworkStreamAgent(lm, models, mux, opts) {
       const gOut = gRes.parsed || { action: 'ignore', kind: 'ui_noise' };
       gateEvents.push({ app: d.app, rev: d.rev, ms: gRes.ms, margin: gRes.margin, out: gOut, diff: d.diffSummary });
 
-      if (gOut.action === 'ignore' || gOut.kind === 'clock_tick' || gOut.kind === 'ui_noise') {
+      if (gOut.kind === 'clock_tick' || gOut.kind === 'ui_noise' ||
+          (gOut.action === 'ignore' && gOut.kind !== 'roster_change')) {
         stats.gateIgnored++;
         continue;
       }

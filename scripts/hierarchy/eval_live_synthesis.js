@@ -456,6 +456,7 @@ function main() {
           suite: 'suite1', cfg, id: ep.id, family: ep.family, pass: ok,
           outcome: res.outcome, result: res.result,
           totalMs: res.totalMs, totalCalls: res.totalCalls, totalRetries: res.totalRetries || 0,
+          smtChecks: res.smtChecks || 0, smtBlocks: res.smtBlocks || 0, smtRepairs: res.smtRepairs || 0,
           actsByApp: stats.actsByApp, trace: res.trace,
         };
         fs.appendFileSync(outJsonl, JSON.stringify(rec) + '\n');
@@ -498,6 +499,7 @@ function main() {
             suite: 'suite2_fault', cfg, id: ep.id, family: ep.family, pass: ok,
             outcome: res.outcome, result: res.result,
             totalMs: res.totalMs, totalCalls: res.totalCalls, totalRetries: res.totalRetries || 0,
+            smtChecks: res.smtChecks || 0, smtBlocks: res.smtBlocks || 0, smtRepairs: res.smtRepairs || 0,
             actsByApp: stats.actsByApp, trace: res.trace,
           };
           fs.appendFileSync(outJsonl, JSON.stringify(rec) + '\n');

@@ -776,6 +776,55 @@ void test_copy_head_grad_and_parity() {
     check_scalar("d_ind_a1", ind_a1, base.d_ind_a1);
     check_scalar("d_ind_a2", ind_a2, base.d_ind_a2);
     check_scalar("d_w_align", w_align, base.d_w_align);
+
+    // 2. Finite-difference gradcheck with force_copy_only={1,0,0} (simulating test-time OOV pv_ns=0)
+    const std::vector<uint8_t> fcopy = {1, 0, 0};
+    auto eval_loss_fc = [&]() {
+        return sliver_copy::copy_head_forward_backward(
+            N_b, K_act, V_s, Dc, sl_raw, alt_short, act_rows, act_base, act_ns,
+            z_act, qc, kcur, kprev, gc, gs, bg, bcs, ind_a1, ind_a2, inv_s, w_rg, w_align, 1, fcopy).loss_sum * inv_s;
+    };
+    const auto base_fc = sliver_copy::copy_head_forward_backward(
+        N_b, K_act, V_s, Dc, sl_raw, alt_short, act_rows, act_base, act_ns,
+        z_act, qc, kcur, kprev, gc, gs, bg, bcs, ind_a1, ind_a2, inv_s, w_rg, w_align, 1, fcopy);
+    auto check_vec_fc = [&](const char* nm, std::vector<float>& vec, const std::vector<float>& ana) {
+        const float eps = 1e-3f;
+        double worst = 0.0;
+        for (std::size_t i = 0; i < vec.size(); ++i) {
+            const float orig = vec[i];
+            vec[i] = orig + eps; const double lp = eval_loss_fc();
+            vec[i] = orig - eps; const double lm = eval_loss_fc();
+            vec[i] = orig;
+            const double num = (lp - lm) / (2.0 * eps);
+            const double rel = std::fabs(num - ana[i]) / std::max(1e-3, std::max(std::fabs(num), std::fabs(static_cast<double>(ana[i]))));
+            if (rel > worst) worst = rel;
+        }
+        std::printf("  [fcopy gradcheck %-9s] worst_rel=%.6f\n", nm, worst);
+        CHECK(worst < 2e-3);
+    };
+    auto check_scalar_fc = [&](const char* nm, float& val, float ana) {
+        const float eps = 1e-3f;
+        const float orig = val;
+        val = orig + eps; const double lp = eval_loss_fc();
+        val = orig - eps; const double lm = eval_loss_fc();
+        val = orig;
+        const double num = (lp - lm) / (2.0 * eps);
+        const double rel = std::fabs(num - ana) / std::max(1e-3, std::max(std::fabs(num), std::fabs(static_cast<double>(ana))));
+        std::printf("  [fcopy gradcheck %-9s] worst_rel=%.6f\n", nm, rel);
+        CHECK(rel < 2e-3);
+    };
+    check_vec_fc("dZ_act", z_act, base_fc.dZ_act);
+    check_vec_fc("d_qc_act", qc, base_fc.d_qc_act);
+    check_vec_fc("d_kc_cur", kcur, base_fc.d_kc_cur);
+    check_vec_fc("d_kc_prev", kprev, base_fc.d_kc_prev);
+    check_vec_fc("d_gc_act", gc, base_fc.d_gc_act);
+    check_vec_fc("d_gs_act", gs, base_fc.d_gs_act);
+    check_vec_fc("d_w_rg", w_rg, base_fc.d_w_rg);
+    check_scalar_fc("d_bg", bg, base_fc.d_bg);
+    check_scalar_fc("d_bcs", bcs, base_fc.d_bcs);
+    check_scalar_fc("d_ind_a1", ind_a1, base_fc.d_ind_a1);
+    check_scalar_fc("d_ind_a2", ind_a2, base_fc.d_ind_a2);
+    check_scalar_fc("d_w_align", w_align, base_fc.d_w_align);
     std::printf("PASS test_copy_head_grad_and_parity\n");
 }
 
