@@ -19,6 +19,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace brolm::hf {
@@ -240,7 +242,8 @@ std::unique_ptr<ReflexTrainer> ReflexTrainer::from_checkpoint(
 ReflexTrainMetrics ReflexTrainer::train_step(
     const std::vector<std::vector<int32_t>>& sequences,
     const std::vector<int>& prompt_lens,
-    float lr_override) {
+    float lr_override,
+    const std::vector<int32_t>* space_peers) {
     bt::DeviceScope scope(dev_);
     if (sequences.empty() || sequences.size() != prompt_lens.size())
         fail_train("train_step: sequences and prompt_lens must be non-empty and equal length");
@@ -268,6 +271,43 @@ ReflexTrainMetrics ReflexTrainer::train_step(
     std::vector<float> c_h(static_cast<std::size_t>(N_b) * half);
     std::vector<float> s_h(static_cast<std::size_t>(N_b) * half);
     std::vector<int32_t> act_rows, act_seq_base, act_ns;
+    std::vector<uint8_t> force_copy_only;
+    std::vector<int32_t> alt_ext = alt_short_;
+    std::unordered_map<int32_t, int32_t> oov_to_ext;
+
+    auto resolve_or_intern = [&](int32_t vid) -> int32_t {
+        if (vid < 0 || vid >= cfg_.vocab_size) return -1;
+        const int32_t si = vocab_to_short_[static_cast<std::size_t>(vid)];
+        if (si >= 0) return si;
+        if (!has_copy_head_) return -1;
+        auto it = oov_to_ext.find(vid);
+        if (it != oov_to_ext.end()) return it->second;
+        const int32_t ext_id = static_cast<int32_t>(alt_ext.size());
+        oov_to_ext[vid] = ext_id;
+        alt_ext.push_back(-1);
+        if (space_peers && static_cast<std::size_t>(vid) < space_peers->size()) {
+            const int32_t pid = (*space_peers)[static_cast<std::size_t>(vid)];
+            if (pid >= 0 && pid < cfg_.vocab_size && pid != vid) {
+                const int32_t psi = vocab_to_short_[static_cast<std::size_t>(pid)];
+                int32_t p_ext = -1;
+                if (psi >= 0) {
+                    p_ext = psi;
+                } else {
+                    auto pit = oov_to_ext.find(pid);
+                    if (pit != oov_to_ext.end()) {
+                        p_ext = pit->second;
+                    } else {
+                        p_ext = static_cast<int32_t>(alt_ext.size());
+                        oov_to_ext[pid] = p_ext;
+                        alt_ext.push_back(-1);
+                    }
+                }
+                alt_ext[static_cast<std::size_t>(ext_id)] = p_ext;
+                if (alt_ext[static_cast<std::size_t>(p_ext)] < 0) alt_ext[static_cast<std::size_t>(p_ext)] = ext_id;
+            }
+        }
+        return ext_id;
+    };
 
     std::vector<float> inv_freq(static_cast<std::size_t>(half));
     for (int i = 0; i < half; ++i) {
@@ -282,11 +322,19 @@ ReflexTrainMetrics ReflexTrainer::train_step(
         const int plen = std::clamp(prompt_lens[static_cast<std::size_t>(b)], 1, static_cast<int>(seq.size()));
         const int pe_row = base_r + std::min(plen, lb);
         int32_t prev1 = cfg_.eos_token_id;
+        std::unordered_set<int32_t> seen_ext;
         for (int t = 0; t < lb; ++t) {
             const int r = base_r + t;
             const int32_t cur = (t < static_cast<int>(seq.size())) ? seq[static_cast<std::size_t>(t)] : cfg_.eos_token_id;
             const int32_t sidx = (cur >= 0 && cur < cfg_.vocab_size) ? vocab_to_short_[static_cast<std::size_t>(cur)] : -1;
-            sl_raw_h[static_cast<std::size_t>(r)] = sidx;
+            const int32_t ext_cur = (sidx >= 0) ? sidx : resolve_or_intern(cur);
+            sl_raw_h[static_cast<std::size_t>(r)] = ext_cur;
+            if (ext_cur >= 0) {
+                seen_ext.insert(ext_cur);
+                if (ext_cur < static_cast<int32_t>(alt_ext.size()) && alt_ext[static_cast<std::size_t>(ext_cur)] >= 0) {
+                    seen_ext.insert(alt_ext[static_cast<std::size_t>(ext_cur)]);
+                }
+            }
             if (sidx >= 0) {
                 sl_idx_h[static_cast<std::size_t>(r)] = sidx;
             } else {
@@ -312,6 +360,15 @@ ReflexTrainMetrics ReflexTrainer::train_step(
                     act_rows.push_back(r);
                     act_seq_base.push_back(base_r);
                     act_ns.push_back(ns);
+                    force_copy_only.push_back(0);
+                } else if (has_copy_head_) {
+                    const int32_t ext_nxt = resolve_or_intern(nxt);
+                    if (ext_nxt >= V_short && seen_ext.count(ext_nxt) > 0) {
+                        act_rows.push_back(r);
+                        act_seq_base.push_back(base_r);
+                        act_ns.push_back(ext_nxt);
+                        force_copy_only.push_back(1);
+                    }
                 }
             }
         }
@@ -411,9 +468,9 @@ ReflexTrainMetrics ReflexTrainer::train_step(
         const auto walign_h = download_f32(w_align_);
 
         const auto cstep = sliver_copy::copy_head_forward_backward(
-            N_b, K_act, V_short, Dc, sl_raw_h, alt_short_, act_rows, act_seq_base, act_ns,
+            N_b, K_act, V_short, Dc, sl_raw_h, alt_ext, act_rows, act_seq_base, act_ns,
             z_h, qc_h, kcur_h, kprev_h, gc_h, gs_h, bg_h[0], bs_h[0], ind_h[0], ind_h[1],
-            1.0f / static_cast<float>(K_act), wrg_h, walign_h[0], 0, {},
+            1.0f / static_cast<float>(K_act), wrg_h, walign_h[0], 0, force_copy_only,
             has_copy_next_ ? std::span<const float>(knext_h) : std::span<const float>{},
             has_copy_next_ ? std::span<const int32_t>(row_pe) : std::span<const int32_t>{});
         if (!std::isfinite(cstep.loss_sum)) fail_train("NaN/Inf copy loss");

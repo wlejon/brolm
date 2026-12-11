@@ -38,7 +38,8 @@ public:
     ReflexTrainMetrics train_step(
         const std::vector<std::vector<int32_t>>& sequences,
         const std::vector<int>& prompt_lens,
-        float lr_override = -1.0f);
+        float lr_override = -1.0f,
+        const std::vector<int32_t>* space_peers = nullptr);
 
     void save(const std::string& out_dir) const;
     std::unique_ptr<ReflexModel> load_model() const;

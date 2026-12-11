@@ -473,16 +473,21 @@ void test_reflex_trainer_online_dagger(const fs::path& tmp) {
         CHECK(tr->has_copy_head() == with_copy);
         CHECK(tr->has_copy_next() == with_copy);
 
-        std::vector<std::vector<int32_t>> seqs = {
-            {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12},
-            {2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24},
-        };
+        std::vector<std::vector<int32_t>> seqs = with_copy
+            ? std::vector<std::vector<int32_t>>{
+                {1, 2, 75, 4, 5, 6, 7, 75, 9, 10, 11, 12},
+                {2, 4, 88, 8, 10, 12, 14, 88, 18, 20, 22, 24},
+              }
+            : std::vector<std::vector<int32_t>>{
+                {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12},
+                {2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24},
+              };
         std::vector<int> plens = {7, 7};
 
         double first_loss = 0.0, last_loss = 0.0;
         for (int s = 0; s < 12; ++s) {
             const auto m = tr->train_step(seqs, plens);
-            CHECK(m.active_tokens > 0);
+            CHECK(m.active_tokens == 10);
             CHECK(m.step == s + 1);
             if (s == 0) first_loss = m.loss;
             last_loss = m.loss;

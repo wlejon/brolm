@@ -275,7 +275,9 @@ inline CopyStepResult copy_head_forward_backward(
             for (int v = 0; v < V_short; ++v) {
                 dzk[v] = (coeff_pv * p_vocab[static_cast<std::size_t>(v)] - reg_each) * inv_scale_batch;
             }
-            dzk[ns] -= gamma_v * inv_scale_batch;
+            if (!fcopy && ns >= 0 && ns < V_short) {
+                dzk[ns] -= gamma_v * inv_scale_batch;
+            }
 
             if (valid_cnt > 0) {
                 const double dg_d = static_cast<double>(kMainW) * (-(p_copy_ns - pv_ns) / P) * g * (1.0 - g) * static_cast<double>(inv_scale_batch);

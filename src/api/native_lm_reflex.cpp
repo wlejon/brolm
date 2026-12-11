@@ -267,7 +267,8 @@ static void decorateReflexTrainer(ObjectBuilder& b) {
 
         try {
             brotensor::DeviceScope scope(w->device);
-            const auto m = w->trainer->train_step(seqs, prompt_lens, lr_override);
+            const std::vector<int32_t>* peers = w->tok ? &w->tok->space_peer_ids() : nullptr;
+            const auto m = w->trainer->train_step(seqs, prompt_lens, lr_override, peers);
             ObjectBuilder out;
             out.set("loss", ev::fromDouble(m.loss));
             out.set("activeTokens", ev::fromDouble(m.active_tokens));
