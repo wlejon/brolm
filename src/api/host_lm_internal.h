@@ -793,6 +793,7 @@ struct PathRefusal {
 };
 PathRefusal checkReadAccess(std::initializer_list<std::string_view> paths);
 PathRefusal checkReadAccess(const std::vector<std::string>& paths);
+PathRefusal checkWriteAccess(std::initializer_list<std::string_view> paths);
 // The refusal thrown into the running program (Error, code EACCES, path).
 Value throwRefusal(const PathRefusal& refusal);
 // `promise` rejected with that Error.
@@ -806,6 +807,7 @@ void registerLMTokenizerClasses();
 void registerLMModelClasses();
 void registerLMReflexClass();
 Value js_loadReflex(Value, std::span<const Value> a);
+Value js_loadReflexTrainer(Value, std::span<const Value> a);
 void registerLMVLClasses();
 void registerLMClipClasses();
 void registerLMLayaClasses();

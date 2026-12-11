@@ -66,12 +66,6 @@ std::vector<float> download_f32(const bt::Tensor& t) {
     return out;
 }
 
-std::vector<uint16_t> to_f16_vec(const std::vector<float>& f) {
-    std::vector<uint16_t> out(f.size());
-    for (std::size_t i = 0; i < f.size(); ++i) out[i] = bt::fp32_to_fp16_bits(f[i]);
-    return out;
-}
-
 std::vector<std::string> split_csv(const std::string& s) {
     std::vector<std::string> out;
     std::stringstream ss(s);
@@ -112,6 +106,7 @@ void train_one_sliver(const std::string& name,
                       const std::vector<sliver_data::Sample>& va_raw,
                       const std::vector<uint8_t>& is_entity_oov,
                       const std::string& init_from_dir,
+                      bool use_copy_next,
                       uint64_t seed) {
     const auto t0 = clk::now();
     uint64_t rng = seed;
@@ -136,8 +131,8 @@ void train_one_sliver(const std::string& name,
     bt::Tensor w_head = init_head.clone();
 
     constexpr int Dc = 256;
-    bt::Tensor w_cq, w_ck, w_ck_prev, w_cg, b_cg, w_cs, b_cs, copy_ind, w_rg, w_align;
-    bt::Tensor d_cq, m_cq, v_cq, d_ck, m_ck, v_ck, d_ckp, m_ckp, v_ckp;
+    bt::Tensor w_cq, w_ck, w_ck_prev, w_ck_next, w_cg, b_cg, w_cs, b_cs, copy_ind, w_rg, w_align;
+    bt::Tensor d_cq, m_cq, v_cq, d_ck, m_ck, v_ck, d_ckp, m_ckp, v_ckp, d_ckn, m_ckn, v_ckn;
     bt::Tensor d_cg, m_cg, v_cg, d_bcg, m_bcg, v_bcg;
     bt::Tensor d_cs, m_cs, v_cs, d_bcs, m_bcs, v_bcs, d_ind, m_ind, v_ind;
     bt::Tensor d_wrg, m_wrg, v_wrg, d_walign, m_walign, v_walign;
@@ -145,6 +140,7 @@ void train_one_sliver(const std::string& name,
         w_cq = make_xavier(dev, Dc, D, rng, 0.5f);
         w_ck = make_xavier(dev, Dc, D, rng, 0.5f);
         w_ck_prev = make_xavier(dev, Dc, D, rng, 0.5f);
+        if (use_copy_next) w_ck_next = make_xavier(dev, Dc, D, rng, 0.25f);
         w_cg = bt::Tensor::zeros_on(dev, 1, D, bt::Dtype::FP32);
         b_cg = bt::Tensor::zeros_on(dev, 1, 1, bt::Dtype::FP32);
         w_cs = bt::Tensor::zeros_on(dev, 1, D, bt::Dtype::FP32);
@@ -157,7 +153,8 @@ void train_one_sliver(const std::string& name,
     sliver_init::try_load_warm_start(
         init_from_dir, name, dev, D, I, Lcnt, V_short, ple_buckets, Dc, use_copy, shortlist_ids,
         tok_embed, ple_table, L, final_g, w_head,
-        w_cq, w_ck, w_ck_prev, w_cg, b_cg, w_cs, b_cs, copy_ind, w_rg, w_align);
+        w_cq, w_ck, w_ck_prev, w_cg, b_cg, w_cs, b_cs, copy_ind, w_rg, w_align,
+        (use_copy && use_copy_next) ? &w_ck_next : nullptr);
 
     struct Slot { bt::Tensor *w, *g, *m, *v; bool decay; };
     std::vector<Slot> slots;
@@ -186,6 +183,7 @@ void train_one_sliver(const std::string& name,
         reg(w_cq, d_cq, m_cq, v_cq, true);
         reg(w_ck, d_ck, m_ck, v_ck, true);
         reg(w_ck_prev, d_ckp, m_ckp, v_ckp, true);
+        if (use_copy_next) reg(w_ck_next, d_ckn, m_ckn, v_ckn, true);
         reg(w_cg, d_cg, m_cg, v_cg, false);
         reg(b_cg, d_bcg, m_bcg, v_bcg, false);
         reg(w_cs, d_cs, m_cs, v_cs, false);
@@ -252,7 +250,8 @@ void train_one_sliver(const std::string& name,
             const int N_b = cu_h.back();
 
             std::vector<int32_t> sl_idx_h(static_cast<std::size_t>(N_b)), sl_raw_h(static_cast<std::size_t>(N_b), -1),
-                b0_h(static_cast<std::size_t>(N_b)), b1_h(static_cast<std::size_t>(N_b));
+                b0_h(static_cast<std::size_t>(N_b)), b1_h(static_cast<std::size_t>(N_b)),
+                row_pe(static_cast<std::size_t>(N_b), 0);
             std::vector<uint8_t> zero_tok_h(static_cast<std::size_t>(N_b), 0);
             std::vector<float> c_h(static_cast<std::size_t>(N_b) * half), s_h(static_cast<std::size_t>(N_b) * half);
             std::vector<int32_t> act_rows, act_seq_base, act_ns;
@@ -293,6 +292,7 @@ void train_one_sliver(const std::string& name,
                     const auto [hb0, hb1] = brolm::hf::reflex_ple_hash(prev, cur, ple_buckets);
                     b0_h[static_cast<std::size_t>(r)] = hb0;
                     b1_h[static_cast<std::size_t>(r)] = hb1;
+                    row_pe[static_cast<std::size_t>(r)] = base_r + std::min(ps.prompt_len, lb);
                     prev = cur;
                     std::memcpy(c_h.data() + static_cast<std::size_t>(r) * half,
                                 cos_base.data() + static_cast<std::size_t>(t) * half, static_cast<std::size_t>(half) * 4);
@@ -403,10 +403,11 @@ void train_one_sliver(const std::string& name,
 
             for (auto& sl : slots) sl.g->zero();
             if (use_copy) {
-                bt::Tensor qc_act_t, kc_cur_t, kc_prev_t, gc_act_t, gs_act_t;
+                bt::Tensor qc_act_t, kc_cur_t, kc_prev_t, kc_next_t, gc_act_t, gs_act_t;
                 lin_f32(w_cq, x_act, qc_act_t);
                 lin_f32(w_ck, x_fin, kc_cur_t);
                 lin_f32(w_ck_prev, x_fin, kc_prev_t);
+                if (use_copy_next) lin_f32(w_ck_next, x_fin, kc_next_t);
                 lin_f32(w_cg, x_act, gc_act_t);
                 lin_f32(w_cs, x_act, gs_act_t);
 
@@ -414,6 +415,7 @@ void train_one_sliver(const std::string& name,
                 const auto qc_h = download_f32(qc_act_t);
                 const auto kcur_h = download_f32(kc_cur_t);
                 const auto kprev_h = download_f32(kc_prev_t);
+                const auto knext_h = use_copy_next ? download_f32(kc_next_t) : std::vector<float>();
                 const auto gc_h = download_f32(gc_act_t);
                 const auto gs_h = download_f32(gs_act_t);
                 const auto bg_h = download_f32(b_cg);
@@ -425,7 +427,9 @@ void train_one_sliver(const std::string& name,
                 const auto cstep = sliver_copy::copy_head_forward_backward(
                     N_b, K_act, V_short, Dc, sl_raw_h, alt_short, act_rows, act_seq_base, act_ns,
                     z_h, qc_h, kcur_h, kprev_h, gc_h, gs_h, bg_h[0], bs_h[0], ind_h[0], ind_h[1],
-                    1.0f / static_cast<float>(K_act), wrg_h, walign_h[0]);
+                    1.0f / static_cast<float>(K_act), wrg_h, walign_h[0], 0, {},
+                    use_copy_next ? std::span<const float>(knext_h) : std::span<const float>{},
+                    use_copy_next ? std::span<const int32_t>(row_pe) : std::span<const int32_t>{});
                 if (!std::isfinite(cstep.loss_sum)) throw std::runtime_error("NaN/Inf copy loss training sliver:" + name);
                 ep_loss += cstep.loss_sum;
                 ep_active += K_act;
@@ -457,6 +461,12 @@ void train_one_sliver(const std::string& name,
                 bt::linear_backward_batched(w_ck_prev, x_fin, dkprev_d, dx_ckp, d_ckp, db_Dc);
                 bt::add_inplace(d_xfin, dx_ck);
                 bt::add_inplace(d_xfin, dx_ckp);
+                if (use_copy_next) {
+                    bt::Tensor dknext_d = bt::Tensor::from_host_on(dev, cstep.d_kc_next.data(), N_b, Dc);
+                    bt::Tensor dx_ckn;
+                    bt::linear_backward_batched(w_ck_next, x_fin, dknext_d, dx_ckn, d_ckn, db_Dc);
+                    bt::add_inplace(d_xfin, dx_ckn);
+                }
             } else {
                 bt::Tensor p_act, dz_act, loss_act, d_xact;
                 bt::softmax_xent_fused_batched(z_act, p_act_d, nullptr,
@@ -516,71 +526,12 @@ void train_one_sliver(const std::string& name,
 
     // Export standalone ReflexModel checkpoint
     const fs::path out_p = fs::path(out_dir) / name;
-    fs::create_directories(out_p);
-    brolm::hf::ReflexConfig rcfg;
-    rcfg.hidden = D; rcfg.intermediate = I; rcfg.layers = Lcnt;
-    rcfg.heads = heads; rcfg.head_dim = hd; rcfg.ple_buckets = ple_buckets;
-    rcfg.shortlist_size = V_short; rcfg.vocab_size = V; rcfg.eos_token_id = eos_id;
-    { std::ofstream cf(out_p / "config.json"); cf << rcfg.to_json(); }
-    fs::copy_file(tok_path, out_p / "tokenizer.json", fs::copy_options::overwrite_existing);
-
-    std::vector<std::vector<float>> f32_keep;
-    std::vector<std::vector<uint16_t>> f16_keep;
-    std::vector<st::WriteEntry> entries;
-    f32_keep.reserve(static_cast<std::size_t>(Lcnt) * 3 + 8);
-    f16_keep.reserve(static_cast<std::size_t>(Lcnt) * 5 + 10);
-    auto add_f32 = [&](const std::string& tname, const bt::Tensor& t) {
-        f32_keep.push_back(download_f32(t));
-        entries.push_back({tname, st::Dtype::F32, {t.rows}, f32_keep.back().data(), f32_keep.back().size() * 4});
-    };
-    auto add_f16 = [&](const std::string& tname, const bt::Tensor& t) {
-        f16_keep.push_back(to_f16_vec(download_f32(t)));
-        entries.push_back({tname, st::Dtype::F16, {t.rows, t.cols}, f16_keep.back().data(), f16_keep.back().size() * 2});
-    };
-
-    entries.push_back({"shortlist_ids", st::Dtype::I32, {V_short}, shortlist_ids.data(), shortlist_ids.size() * 4});
-    add_f16("tok_embed.weight", tok_embed);
-    add_f16("ple_table.weight", ple_table);
-    for (int l = 0; l < Lcnt; ++l) {
-        const std::string pre = "layers." + std::to_string(l) + ".";
-        add_f32(pre + "ln1.weight", L[l].ln1_g);
-        const auto hq = download_f32(L[l].w_q);
-        const auto hk = download_f32(L[l].w_k);
-        const auto hv = download_f32(L[l].w_v);
-        std::vector<float> qkv;
-        qkv.reserve(hq.size() + hk.size() + hv.size());
-        qkv.insert(qkv.end(), hq.begin(), hq.end());
-        qkv.insert(qkv.end(), hk.begin(), hk.end());
-        qkv.insert(qkv.end(), hv.begin(), hv.end());
-        f16_keep.push_back(to_f16_vec(qkv));
-        entries.push_back({pre + "qkv.weight", st::Dtype::F16, {3 * D, D}, f16_keep.back().data(), f16_keep.back().size() * 2});
-        add_f16(pre + "o.weight", L[l].w_o);
-        add_f32(pre + "ln2.weight", L[l].ln2_g);
-        add_f16(pre + "gate_up.weight", L[l].w_gate_up);
-        add_f16(pre + "down.weight", L[l].w_down);
-    }
-    add_f32("final_norm.weight", final_g);
-    add_f16("lm_head_short.weight", w_head);
-    if (use_copy) {
-        add_f16("copy_wq", w_cq);
-        add_f16("copy_wk", w_ck);
-        add_f16("copy_wk_prev", w_ck_prev);
-        add_f16("copy_wg", w_cg);
-        f32_keep.push_back(download_f32(b_cg));
-        entries.push_back({"copy_bg", st::Dtype::F32, {1, 1}, f32_keep.back().data(), 4});
-        add_f16("copy_ws", w_cs);
-        f32_keep.push_back(download_f32(b_cs));
-        entries.push_back({"copy_bs", st::Dtype::F32, {1, 1}, f32_keep.back().data(), 4});
-        f32_keep.push_back(download_f32(copy_ind));
-        entries.push_back({"copy_ind", st::Dtype::F32, {2, 1}, f32_keep.back().data(), 8});
-        f32_keep.push_back(download_f32(w_rg));
-        entries.push_back({"copy_wrg", st::Dtype::F32, {Dc}, f32_keep.back().data(), static_cast<std::size_t>(Dc) * 4});
-        f32_keep.push_back(download_f32(w_align));
-        entries.push_back({"copy_walign", st::Dtype::F32, {1}, f32_keep.back().data(), 4});
-        entries.push_back({"copy_alt_short", st::Dtype::I32, {V_short}, alt_short.data(), alt_short.size() * 4});
-    }
-    st::write_file((out_p / "model.safetensors").string(), entries);
-    const double disk_mb = static_cast<double>(fs::file_size(out_p / "model.safetensors")) / (1024.0 * 1024.0);
+    const double disk_mb = sliver_init::export_reflex_checkpoint(
+        out_p, tok_path, V, V_short, eos_id, D, I, Lcnt, heads, hd, ple_buckets, Dc,
+        use_copy, use_copy_next, shortlist_ids, alt_short,
+        tok_embed, ple_table, L, final_g, w_head,
+        w_cq, w_ck, w_ck_prev, use_copy_next ? &w_ck_next : nullptr,
+        w_cg, b_cg, w_cs, b_cs, copy_ind, w_rg, w_align);
 
     auto rm = brolm::hf::ReflexModel::load(out_p.string());
     const double step_ms = rm->bench_step_ms(256);
@@ -601,42 +552,19 @@ void train_one_sliver(const std::string& name,
 }
 
 int run(int argc, char** argv) {
-    std::string teacher_dir = "/home/j/projects/brolm/weights/Qwen4-35B-A3B";
-    std::string data_dir = "/home/j/projects/brolm/weights/hierarchy/data";
-    std::string out_dir = "/home/j/projects/brolm/weights/hierarchy";
-    std::string models_csv = "l1_act:4,l1_critic:4,l1_observe:6,l2_skill:6,l3_meta:8";
-    std::string oov_ids_path;
-    std::string init_from_dir;
-    int Lcnt = 6, D = 512, I = 1536, heads = 8, V_short = 16384, ple_buckets = 16384, seq_T = 512;
-    int epochs = 22, batch_size = 16, anchor_samples = 16;
-    float lr_max = 1.2e-3f;
-    bool reuse_init = false;
-
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
-        auto next = [&]() -> std::string {
-            if (i + 1 >= argc) throw std::runtime_error(a + " needs a value");
-            return argv[++i];
-        };
-        if (a == "--teacher") teacher_dir = next();
-        else if (a == "--data-dir") data_dir = next();
-        else if (a == "--out-dir") out_dir = next();
-        else if (a == "--models") models_csv = next();
-        else if (a == "--layers") Lcnt = std::stoi(next());
-        else if (a == "--hidden") D = std::stoi(next());
-        else if (a == "--inter") I = std::stoi(next());
-        else if (a == "--heads") heads = std::stoi(next());
-        else if (a == "--shortlist") V_short = std::stoi(next());
-        else if (a == "--seq") seq_T = std::stoi(next());
-        else if (a == "--epochs") epochs = std::stoi(next());
-        else if (a == "--batch") batch_size = std::stoi(next());
-        else if (a == "--anchor-samples") anchor_samples = std::stoi(next());
-        else if (a == "--lr") lr_max = std::stof(next());
-        else if (a == "--reuse-init") reuse_init = true;
-        else if (a == "--oov-ids") oov_ids_path = next();
-        else if (a == "--init-from") init_from_dir = next();
-        else throw std::runtime_error("unknown option " + a);
-    }
+    const auto cli = sliver_init::parse_cli_args(argc, argv);
+    const std::string& teacher_dir = cli.teacher_dir;
+    const std::string& data_dir = cli.data_dir;
+    const std::string& out_dir = cli.out_dir;
+    const std::string& models_csv = cli.models_csv;
+    const std::string& oov_ids_path = cli.oov_ids_path;
+    const std::string& init_from_dir = cli.init_from_dir;
+    int Lcnt = cli.Lcnt, D = cli.D, I = cli.I, heads = cli.heads;
+    int V_short = cli.V_short, ple_buckets = cli.ple_buckets, seq_T = cli.seq_T;
+    int epochs = cli.epochs, batch_size = cli.batch_size, anchor_samples = cli.anchor_samples;
+    float lr_max = cli.lr_max;
+    bool reuse_init = cli.reuse_init;
+    const bool copy_next = cli.copy_next;
 
     bt::init();
     const auto t_all = clk::now();
@@ -888,44 +816,19 @@ int run(int argc, char** argv) {
     }
 
     std::vector<int32_t> alt_short(static_cast<std::size_t>(V_short), -1);
+    const auto& peers = tok.space_peer_ids();
     int peer_pairs = 0;
     for (int s = 0; s < V_short; ++s) {
-        const std::string pc = tok.decode({shortlist_ids[static_cast<std::size_t>(s)]});
-        if (pc.empty()) continue;
-        std::string peer_s;
-        if (pc[0] == ' ' && pc.size() > 1) peer_s = pc.substr(1);
-        else if (pc[0] != ' ') peer_s = " " + pc;
-        else continue;
-        const auto pids = tok.encode(peer_s);
-        if (pids.size() == 1 && pids[0] >= 0 && pids[0] < V) {
-            const int32_t ps = vocab_to_short[static_cast<std::size_t>(pids[0])];
-            if (ps >= 0 && ps != s) {
-                alt_short[static_cast<std::size_t>(s)] = ps;
-                ++peer_pairs;
-            }
+        const int32_t vid = shortlist_ids[static_cast<std::size_t>(s)];
+        const int32_t pid = (vid >= 0 && static_cast<std::size_t>(vid) < peers.size()) ? peers[static_cast<std::size_t>(vid)] : -1;
+        if (pid >= 0 && pid < V) {
+            const int32_t ps = vocab_to_short[static_cast<std::size_t>(pid)];
+            if (ps >= 0 && ps != s) { alt_short[static_cast<std::size_t>(s)] = ps; ++peer_pairs; }
         }
     }
     std::printf("[distill-slivers] mapped %d BPE leading-space peer links across shortlist=%d\n", peer_pairs, V_short);
 
-    std::vector<uint8_t> is_entity_oov(static_cast<std::size_t>(V), 0);
-    if (!oov_ids_path.empty()) {
-        std::ifstream of(oov_ids_path);
-        if (!of) throw std::runtime_error("cannot open --oov-ids file: " + oov_ids_path);
-        std::string txt((std::istreambuf_iterator<char>(of)), std::istreambuf_iterator<char>());
-        const auto jv = bt::json::parse(txt);
-        int cnt = 0;
-        if (jv.is_array()) {
-            for (const auto& el : jv.as_array()) {
-                if (!el.is_number()) continue;
-                const int32_t id = static_cast<int32_t>(el.as_number());
-                if (id >= 0 && id < V && !is_entity_oov[static_cast<std::size_t>(id)]) {
-                    is_entity_oov[static_cast<std::size_t>(id)] = 1;
-                    ++cnt;
-                }
-            }
-        }
-        std::printf("[distill-slivers] loaded %d entity OOV-simulation token IDs from %s\n", cnt, oov_ids_path.c_str());
-    }
+    const auto is_entity_oov = sliver_init::load_entity_oov_flags(oov_ids_path, V);
 
     for (std::size_t ti = 0; ti < tasks.size(); ++ti) {
         const auto& mt = tasks[ti];
@@ -933,7 +836,7 @@ int run(int argc, char** argv) {
                          D, I, mt.layers, heads, hd, ple_buckets, seq_T,
                          mt.use_copy, epochs, batch_size, lr_max,
                          shortlist_ids, vocab_to_short, alt_short, init_tok_emb, init_head,
-                         mt.tr_pack, mt.va_raw, is_entity_oov, init_from_dir, 0x900100ULL + ti * 1337ULL);
+                         mt.tr_pack, mt.va_raw, is_entity_oov, init_from_dir, copy_next, 0x900100ULL + ti * 1337ULL);
     }
     std::printf("[distill-slivers] ALL %zu slivers distilled in %.1fs!\n", tasks.size(), sec_since(t_all));
     return 0;

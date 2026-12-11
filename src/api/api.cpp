@@ -34,11 +34,11 @@ std::string gatePath(std::string_view resolved) {
     return std::string(u.begin(), u.end());
 }
 
-PathRefusal checkOne(std::string_view resolved) {
+PathRefusal checkOne(std::string_view resolved, ev::AccessKind kind = ev::AccessKind::Read) {
     PathRefusal r;
     if (resolved.empty()) return r;
     r.path = gatePath(resolved);
-    r.message = ev::checkAccess(ev::AccessKind::Read, r.path);
+    r.message = ev::checkAccess(kind, r.path);
     return r;
 }
 
@@ -47,7 +47,7 @@ PathRefusal checkOne(std::string_view resolved) {
 PathRefusal checkReadAccess(std::initializer_list<std::string_view> paths) {
     if (!ev::accessGateActive()) return {};
     for (std::string_view p : paths) {
-        if (PathRefusal r = checkOne(p)) return r;
+        if (PathRefusal r = checkOne(p, ev::AccessKind::Read)) return r;
     }
     return {};
 }
@@ -55,7 +55,15 @@ PathRefusal checkReadAccess(std::initializer_list<std::string_view> paths) {
 PathRefusal checkReadAccess(const std::vector<std::string>& paths) {
     if (!ev::accessGateActive()) return {};
     for (const std::string& p : paths) {
-        if (PathRefusal r = checkOne(p)) return r;
+        if (PathRefusal r = checkOne(p, ev::AccessKind::Read)) return r;
+    }
+    return {};
+}
+
+PathRefusal checkWriteAccess(std::initializer_list<std::string_view> paths) {
+    if (!ev::accessGateActive()) return {};
+    for (std::string_view p : paths) {
+        if (PathRefusal r = checkOne(p, ev::AccessKind::Write)) return r;
     }
     return {};
 }
@@ -117,6 +125,7 @@ void installLM() {
     lmObj.def("loadGemma2", 1, js_loadGemma2);
     lmObj.def("loadHf", 1, js_loadHf);
     lmObj.def("loadReflex", 1, js_loadReflex);
+    lmObj.def("loadReflexTrainer", 1, js_loadReflexTrainer);
     lmObj.def("loadModel", 1, js_loadQwen);
     lmObj.def("loadQwen35", 1, js_loadQwen35);
     lmObj.def("loadQwen3VL", 1, js_loadQwen3VL);

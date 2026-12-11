@@ -376,6 +376,14 @@ void runAccessGateTests() {
         "  const rgen2 = Array.from(rx.model.generate(p, { maxNewTokens: 4, stopOnEos: false, grammar: rg, sampling: { temperature: 0 } }));\n"
         "  if (rgen2.length < 1 || typeof rx.model.lastMargin !== 'number' || !(rx.model.lastMargin >= 0) || !(rx.model.lastMinMargin >= 0)) return 'reflex margin failed';\n"
         "  if (!(rx.model.benchStepMs(4) >= 0)) return 'reflex benchStepMs failed';\n"
+        "  if (rx.model.cacheSlots !== 6 || rx.model.setCacheSlots(4) !== 4) return 'reflex cacheSlots failed';\n"
+        "  const sc = rx.model.scoreCandidates(p, [[0, 2], [4, 6]], { posToken: 2, negToken: 4 });\n"
+        "  if (!sc || sc.scores.length !== 2 || sc.margins.length !== 2 || sc.bestIndex < 0) return 'reflex scoreCandidates failed';\n"
+        "  const trp = bro.lm.loadReflexTrainer(" + js(rdir) + ", { device: 'cpu', lr: 1e-3 });\n"
+        "  const tm = trp.trainer.trainStep([{ promptIds: [0, 2, 4], targetIds: [6, 8] }]);\n"
+        "  if (!(tm.loss > 0) || tm.step !== 1 || tm.activeTokens !== 2) return 'reflex trainStep failed';\n"
+        "  const lm2 = trp.trainer.loadModel();\n"
+        "  if (!lm2 || lm2.shortlistSize !== 16) return 'reflex trainer loadModel failed';\n"
         "  return 'ok';\n"
         "})()");
     fs::remove_all(froot, ec);

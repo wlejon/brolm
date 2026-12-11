@@ -5,6 +5,7 @@
 #include "object_builder.h"
 
 #include "brolm/hf_reflex.h"
+#include "brolm/hf_reflex_train.h"
 #include "brolm/qwen_tokenizer.h"
 
 #include <algorithm>
@@ -38,10 +39,22 @@ struct HostReflexModel {
 };
 
 HostClass g_reflexModelClass;
+HostClass g_reflexTrainerClass;
+
+struct HostReflexTrainer {
+    std::unique_ptr<brolm::hf::ReflexTrainer> trainer;
+    std::shared_ptr<brolm::qwen::Tokenizer> tok;
+    brotensor::Device device = brotensor::Device::CPU;
+};
 
 static HostReflexModel* hostReflexOf(Value v) {
     if (!ev::isObject(v)) return nullptr;
     return static_cast<HostReflexModel*>(g_reflexModelClass.unwrap(v));
+}
+
+static HostReflexTrainer* hostReflexTrainerOf(Value v) {
+    if (!ev::isObject(v)) return nullptr;
+    return static_cast<HostReflexTrainer*>(g_reflexTrainerClass.unwrap(v));
 }
 
 static void decorateReflexModel(ObjectBuilder& b) {
@@ -184,8 +197,124 @@ static void decorateReflexModel(ObjectBuilder& b) {
     });
 }
 
+static void decorateReflexTrainer(ObjectBuilder& b) {
+    b.accessor("step", [](Value self, std::span<const Value>) {
+        auto* w = hostReflexTrainerOf(self);
+        return ev::fromDouble(w && w->trainer ? w->trainer->step() : 0);
+    });
+    b.accessor("hasCopyHead", [](Value self, std::span<const Value>) {
+        auto* w = hostReflexTrainerOf(self);
+        return ev::fromBool(w && w->trainer ? w->trainer->has_copy_head() : false);
+    });
+    b.accessor(
+        "lr",
+        [](Value self, std::span<const Value>) {
+            auto* w = hostReflexTrainerOf(self);
+            return ev::fromDouble(w && w->trainer ? w->trainer->lr() : 0.0);
+        },
+        [](Value self, std::span<const Value> a) {
+            auto* w = hostReflexTrainerOf(self);
+            if (w && w->trainer && !a.empty() && ev::isNumber(a[0])) {
+                w->trainer->set_lr(static_cast<float>(ev::toDouble(a[0])));
+            }
+            return ev::undefined();
+        });
+
+    b.def("trainStep", 1, [](Value self, std::span<const Value> a) -> Value {
+        auto* w = hostReflexTrainerOf(self);
+        if (!w || !w->trainer) return ev::throwTypeError("LMReflexTrainer.trainStep: not an LMReflexTrainer");
+        if (a.empty() || !ev::isObject(a[0]))
+            return ev::throwTypeError("LMReflexTrainer.trainStep(examples, opts?): examples array required");
+        ev::Persistent arr(a[0]);
+        double n_d = 0;
+        if (!propNumber(arr.get(), "length", n_d) || n_d <= 0)
+            return ev::throwTypeError("LMReflexTrainer.trainStep: non-empty examples array required");
+
+        float lr_override = -1.0f;
+        if (a.size() >= 2 && ev::isObject(a[1])) {
+            double d = 0;
+            if (propNumber(a[1], "lr", d)) lr_override = static_cast<float>(d);
+        }
+
+        const uint32_t N = static_cast<uint32_t>(n_d);
+        std::vector<std::vector<int32_t>> seqs;
+        std::vector<int> prompt_lens;
+        seqs.reserve(N);
+        prompt_lens.reserve(N);
+        const int32_t eos_id = w->trainer->config().eos_token_id;
+        for (uint32_t i = 0; i < N; ++i) {
+            ev::Persistent ex(ev::getElement(arr.get(), i));
+            if (!ev::isObject(ex.get())) continue;
+            std::vector<int32_t> pids, tids;
+            std::string pstr, tstr;
+            Value pv = ev::getProperty(ex.get(), "promptIds");
+            Value tv = ev::getProperty(ex.get(), "targetIds");
+            if (ev::isObject(pv) && ev::isObject(tv)) {
+                pids = readInt32Array(pv);
+                tids = readInt32Array(tv);
+            } else if (propString(ex.get(), "prompt", pstr) && propString(ex.get(), "target", tstr) && w->tok) {
+                pids = w->tok->encode(pstr);
+                tids = w->tok->encode(tstr);
+                if (eos_id >= 0) tids.push_back(eos_id);
+            }
+            if (pids.empty() || tids.empty()) continue;
+            prompt_lens.push_back(static_cast<int>(pids.size()));
+            pids.insert(pids.end(), tids.begin(), tids.end());
+            seqs.push_back(std::move(pids));
+        }
+        if (seqs.empty())
+            return ev::throwTypeError("LMReflexTrainer.trainStep: no valid {prompt,target} or {promptIds,targetIds} examples");
+
+        try {
+            brotensor::DeviceScope scope(w->device);
+            const auto m = w->trainer->train_step(seqs, prompt_lens, lr_override);
+            ObjectBuilder out;
+            out.set("loss", ev::fromDouble(m.loss));
+            out.set("activeTokens", ev::fromDouble(m.active_tokens));
+            out.set("step", ev::fromDouble(m.step));
+            return out.build();
+        } catch (const std::exception& e) {
+            return ev::throwError(std::string("LMReflexTrainer.trainStep: ") + e.what());
+        }
+    });
+
+    b.def("save", 1, [](Value self, std::span<const Value> a) -> Value {
+        auto* w = hostReflexTrainerOf(self);
+        if (!w || !w->trainer) return ev::throwTypeError("LMReflexTrainer.save: not an LMReflexTrainer");
+        if (a.empty() || !ev::isString(a[0])) return ev::throwTypeError("LMReflexTrainer.save(outDir): outDir string required");
+        const std::string outDir = resolvePath(ev::toUtf8(a[0]));
+        if (PathRefusal r = checkWriteAccess({outDir})) return throwRefusal(r);
+        try {
+            brotensor::DeviceScope scope(w->device);
+            w->trainer->save(outDir);
+            return ev::undefined();
+        } catch (const std::exception& e) {
+            return ev::throwError(std::string("LMReflexTrainer.save: ") + e.what());
+        }
+    });
+
+    b.def("loadModel", 0, [](Value self, std::span<const Value>) -> Value {
+        auto* w = hostReflexTrainerOf(self);
+        if (!w || !w->trainer) return ev::throwTypeError("LMReflexTrainer.loadModel: not an LMReflexTrainer");
+        try {
+            auto hw = std::make_unique<HostReflexModel>();
+            hw->device = w->device;
+            {
+                brotensor::DeviceScope scope(w->device);
+                hw->model = w->trainer->load_model();
+            }
+            hw->tok = w->tok;
+            hw->defaultEos = hw->model->config().eos_token_id;
+            return g_reflexModelClass.createInstance(std::move(hw));
+        } catch (const std::exception& e) {
+            return ev::throwError(std::string("LMReflexTrainer.loadModel: ") + e.what());
+        }
+    });
+}
+
 void registerLMReflexClass() {
     g_reflexModelClass.install("LMReflexModel", 0, nullptr, decorateReflexModel);
+    g_reflexTrainerClass.install("LMReflexTrainer", 0, nullptr, decorateReflexTrainer);
 }
 
 Value js_loadReflex(Value, std::span<const Value> a) {
@@ -229,6 +358,54 @@ Value js_loadReflex(Value, std::span<const Value> a) {
         return res.build();
     } catch (const std::exception& e) {
         return ev::throwError(std::string("loadReflex: ") + e.what());
+    }
+}
+
+Value js_loadReflexTrainer(Value, std::span<const Value> a) {
+    namespace fs = std::filesystem;
+    if (a.empty() || !ev::isString(a[0]))
+        return ev::throwTypeError("loadReflexTrainer(dir, opts?): dir string required");
+    const std::string dir = resolvePath(ev::toUtf8(a[0]));
+    std::string tokPath;
+    brotensor::init();
+    brotensor::Device dev = autoDevice();
+    brolm::hf::ReflexTrainConfig tcfg;
+    if (a.size() >= 2 && ev::isObject(a[1])) {
+        propString(a[1], "tokenizerPath", tokPath);
+        std::string err;
+        if (!parseDeviceOpt(a[1], dev, err)) return ev::throwTypeError(err);
+        double d = 0;
+        if (propNumber(a[1], "lr", d)) tcfg.lr = static_cast<float>(d);
+        if (propNumber(a[1], "weightDecay", d)) tcfg.weight_decay = static_cast<float>(d);
+        if (propNumber(a[1], "labelSmoothing", d)) tcfg.label_smoothing = static_cast<float>(d);
+    }
+    if (PathRefusal r = checkReadAccess({dir})) return throwRefusal(r);
+    if (tokPath.empty()) {
+        for (const fs::path& p : {fs::path(dir) / "tokenizer.json", fs::path(dir) / "tokenizer-compat" / "tokenizer.json"}) {
+            if (fs::exists(p)) { tokPath = p.string(); break; }
+        }
+        if (tokPath.empty())
+            return ev::throwTypeError("loadReflexTrainer: no tokenizer.json in " + dir + " (pass opts.tokenizerPath)");
+    } else {
+        tokPath = resolvePath(tokPath);
+        if (PathRefusal r = checkReadAccess({tokPath})) return throwRefusal(r);
+    }
+
+    try {
+        auto hw = std::make_unique<HostReflexTrainer>();
+        hw->device = dev;
+        {
+            brotensor::DeviceScope scope(dev);
+            hw->trainer = brolm::hf::ReflexTrainer::from_checkpoint(dir, tcfg);
+        }
+        hw->tok = std::make_shared<brolm::qwen::Tokenizer>(brolm::qwen::Tokenizer::from_tokenizer_json(tokPath));
+        auto tok = hw->tok;
+        ObjectBuilder res;
+        res.set("trainer", g_reflexTrainerClass.createInstance(std::move(hw)));
+        res.set("tokenizer", makeQwenTokenizerValue(tok));
+        return res.build();
+    } catch (const std::exception& e) {
+        return ev::throwError(std::string("loadReflexTrainer: ") + e.what());
     }
 }
 

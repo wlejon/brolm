@@ -4,6 +4,7 @@
 //   3. Optional backward-compatible copy_wk_next finite-difference gradcheck & load/prefix parity
 
 #include "brolm/hf_reflex.h"
+#include "brolm/hf_reflex_train.h"
 #include "brolm/qwen_tokenizer.h"
 #include "brolm/verified_validator.h"
 #include "../tools/distill_copy_head.h"
@@ -455,6 +456,56 @@ void test_live_validator_masking(const fs::path& tmp) {
     std::printf("live validator masking: %d/4 first-pass SMT valid\n", valid_cnt);
 }
 
+void test_reflex_trainer_online_dagger(const fs::path& tmp) {
+    // Verify online DAgger micro-updates on BOTH a standard shortlist ReflexModel
+    // and a copy-head + copy_wk_next ReflexModel.
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool with_copy = (mode == 1);
+        const fs::path src = tmp / (with_copy ? "tr_copy_src" : "tr_std_src");
+        const fs::path dst = tmp / (with_copy ? "tr_copy_dst" : "tr_std_dst");
+        write_tiny_reflex(src, with_copy, with_copy);
+
+        brolm::hf::ReflexTrainConfig tc;
+        tc.lr = 3e-3f;
+        tc.weight_decay = 0.0f;
+        tc.label_smoothing = 0.01f;
+        auto tr = brolm::hf::ReflexTrainer::from_checkpoint(src.string(), tc);
+        CHECK(tr->has_copy_head() == with_copy);
+        CHECK(tr->has_copy_next() == with_copy);
+
+        std::vector<std::vector<int32_t>> seqs = {
+            {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12},
+            {2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24},
+        };
+        std::vector<int> plens = {7, 7};
+
+        double first_loss = 0.0, last_loss = 0.0;
+        for (int s = 0; s < 12; ++s) {
+            const auto m = tr->train_step(seqs, plens);
+            CHECK(m.active_tokens > 0);
+            CHECK(m.step == s + 1);
+            if (s == 0) first_loss = m.loss;
+            last_loss = m.loss;
+        }
+        std::printf("ReflexTrainer(%s) online DAgger loss: %.4f -> %.4f\n",
+                    with_copy ? "copy+next" : "shortlist", first_loss, last_loss);
+        CHECK(last_loss < first_loss * 0.6);
+
+        tr->save(dst.string());
+        auto reloaded = brolm::hf::ReflexModel::load(dst.string());
+        CHECK(reloaded->has_copy_head() == with_copy);
+        CHECK(reloaded->has_copy_next() == with_copy);
+
+        auto live = tr->load_model();
+        brolm::detail::GenerateOptions go;
+        go.max_new_tokens = 4;
+        go.stop_on_eos = false;
+        go.sampling.temperature = 0.0f;
+        const std::vector<int32_t> p(seqs[0].begin(), seqs[0].begin() + 7);
+        CHECK(live->generate(p, 0, go) == reloaded->generate(p, 0, go));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -469,6 +520,7 @@ int main() {
     test_copy_wk_next_gradcheck();
     test_score_candidates_parity(tmp);
     test_live_validator_masking(tmp);
+    test_reflex_trainer_online_dagger(tmp);
 
     fs::remove_all(tmp, ec);
     if (g_fails == 0) {
