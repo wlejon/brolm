@@ -77,6 +77,10 @@ static void decorateReflexModel(ObjectBuilder& b) {
         auto* w = hostReflexOf(self);
         return ev::fromDouble(w && w->model ? w->model->last_prefix_hit() : 0);
     });
+    b.accessor("cacheSlots", [](Value self, std::span<const Value>) {
+        auto* w = hostReflexOf(self);
+        return ev::fromDouble(w && w->model ? w->model->cache_slots() : 0);
+    });
 
     b.def("generate", 1, [](Value self, std::span<const Value> a) -> Value {
         auto* w = hostReflexOf(self);
@@ -94,7 +98,7 @@ static void decorateReflexModel(ObjectBuilder& b) {
         }
         try {
             brotensor::DeviceScope scope(w->device);
-            const std::vector<std::string>* pieces = opts.grammar ? &w->shortlistPieces() : nullptr;
+            const std::vector<std::string>* pieces = (opts.grammar || opts.validator) ? &w->shortlistPieces() : nullptr;
             auto dec_fn = [tok = w->tok](int32_t id) { return tok->decode(std::vector<int32_t>{id}); };
             auto enc_fn = [tok = w->tok](const std::string& s) { return tok->encode(s); };
             const std::vector<int32_t>* peers = w->tok ? &w->tok->space_peer_ids() : nullptr;
@@ -110,6 +114,60 @@ static void decorateReflexModel(ObjectBuilder& b) {
         if (!w || !w->model) return ev::throwTypeError("LMReflexModel.resetCache: not an LMReflexModel");
         w->model->reset_cache();
         return ev::undefined();
+    });
+
+    b.def("setCacheSlots", 1, [](Value self, std::span<const Value> a) -> Value {
+        auto* w = hostReflexOf(self);
+        if (!w || !w->model) return ev::throwTypeError("LMReflexModel.setCacheSlots: not an LMReflexModel");
+        if (a.empty() || !ev::isNumber(a[0])) return ev::throwTypeError("LMReflexModel.setCacheSlots(n): number required");
+        w->model->set_cache_slots(static_cast<int>(ev::toDouble(a[0])));
+        return ev::fromDouble(w->model->cache_slots());
+    });
+
+    b.def("scoreCandidates", 2, [](Value self, std::span<const Value> a) -> Value {
+        auto* w = hostReflexOf(self);
+        if (!w || !w->model) return ev::throwTypeError("LMReflexModel.scoreCandidates: not an LMReflexModel");
+        if (a.size() < 2 || !ev::isObject(a[1]))
+            return ev::throwTypeError("LMReflexModel.scoreCandidates(sharedPrefixIds, suffixIdsList, opts?)");
+        std::vector<int32_t> prefix = readInt32Array(a[0]);
+        ev::Persistent sufArr(a[1]);
+        double n_d = 0;
+        if (!propNumber(sufArr.get(), "length", n_d) || n_d <= 0)
+            return ev::throwTypeError("LMReflexModel.scoreCandidates: non-empty suffixIdsList required");
+        const uint32_t N = static_cast<uint32_t>(n_d);
+        std::vector<std::vector<int32_t>> suffixes;
+        suffixes.reserve(N);
+        for (uint32_t i = 0; i < N; ++i) {
+            suffixes.push_back(readInt32Array(ev::getElement(sufArr.get(), i)));
+        }
+
+        auto resolveTok = [&](Value v, const char* fallback_str) -> int32_t {
+            if (ev::isNumber(v)) return static_cast<int32_t>(ev::toDouble(v));
+            std::string s = ev::isString(v) ? ev::toUtf8(v) : std::string(fallback_str);
+            if (!w->tok) return -1;
+            auto ids = w->tok->encode(s);
+            return ids.empty() ? -1 : ids[0];
+        };
+        int32_t posTok = resolveTok(ev::undefined(), " yes");
+        int32_t negTok = resolveTok(ev::undefined(), " no");
+        if (a.size() >= 3 && ev::isObject(a[2])) {
+            ev::Persistent opts(a[2]);
+            Value pv = ev::getProperty(opts.get(), "posToken");
+            if (!ev::isUndefined(pv) && !ev::isNull(pv)) posTok = resolveTok(pv, " yes");
+            Value nv = ev::getProperty(opts.get(), "negToken");
+            if (!ev::isUndefined(nv) && !ev::isNull(nv)) negTok = resolveTok(nv, " no");
+        }
+        try {
+            brotensor::DeviceScope scope(w->device);
+            auto r = w->model->score_candidates(prefix, suffixes, posTok, negTok);
+            ObjectBuilder out;
+            out.set("bestIndex", ev::fromDouble(r.best_index));
+            out.set("scores", makeFloat32Array(r.scores.data(), r.scores.size()));
+            out.set("margins", makeFloat32Array(r.margins.data(), r.margins.size()));
+            return out.build();
+        } catch (const std::exception& e) {
+            return ev::throwError(std::string("LMReflexModel.scoreCandidates: ") + e.what());
+        }
     });
 
     b.def("benchStepMs", 0, [](Value self, std::span<const Value> a) -> Value {

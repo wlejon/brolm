@@ -6,7 +6,8 @@
 // Runs completely independently of Qwen4-35B-A3B (zero 35B weights in RAM/VRAM,
 // ~10-25 MB total footprint, fits in L3 cache) inside a captured VulkanGraph
 // for >2,000 tok/s (<0.5 ms/token) single-stream generation with full Brass-JIT
-// and TokenTrie Grammar support over its compact shortlist vocabulary.
+// and TokenTrie Grammar + VerifiedValidator SMT masking support over its compact
+// shortlist vocabulary + open-vocab copy head.
 
 #include "brolm/detail/generate.h"
 #include "brolm/grammar.h"
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -95,6 +97,32 @@ struct ReflexState {
     std::vector<std::pair<int32_t, int32_t>> short_alt_override;
 };
 
+struct CandidateScoreResult {
+    int best_index = -1;
+    std::vector<float> scores;   // sigmoid(logit[pos] - logit[neg]) per candidate
+    std::vector<float> margins;  // raw logit[pos] - logit[neg] per candidate
+};
+
+// Incremental mid-generation SMT field masker (implemented in hf_reflex_batch.cpp).
+class ValidatorStreamMasker {
+public:
+    ValidatorStreamMasker(const brolm::VerifiedValidator* validator, const std::string& context_json);
+    bool active() const { return in_field_; }
+    void mask_logits(float* logits, int V_short, const std::vector<std::string>& sl_pieces,
+                     const std::vector<std::string>& dyn_pieces) const;
+    void accept(const std::string& text);
+
+private:
+    void maybe_enter_field();
+    const brolm::VerifiedValidator* validator_ = nullptr;
+    std::vector<std::pair<std::string, int64_t>> base_ctx_;
+    std::string generated_;
+    bool in_field_ = false;
+    std::string active_field_;
+    std::string field_buf_;
+    std::vector<std::string> allowed_values_;
+};
+
 class ReflexModel {
 public:
     static std::unique_ptr<ReflexModel> load(const std::string& dir);
@@ -120,7 +148,7 @@ public:
     void step(ReflexState& s, int32_t tok_id, bool greedy_argmax,
               int32_t& out_short_idx, std::vector<float>* out_logits_short) const;
 
-    // Full standalone generation (greedy, stochastic, optional Grammar masked over shortlist + dynamic OOV copy!).
+    // Full standalone generation (greedy, stochastic, optional Grammar + VerifiedValidator SMT masking).
     std::vector<int32_t> generate(
         const std::vector<int32_t>& prompt_ids,
         int eos_id,
@@ -131,6 +159,13 @@ public:
         const std::atomic<bool>* cancel = nullptr,
         const std::function<std::vector<int32_t>(const std::string&)>& encode_fn = nullptr,
         const std::vector<int32_t>* space_peers = nullptr) const;
+
+    // Batched shared-prefix candidate scoring in ONE packed varlen GPU forward pass.
+    CandidateScoreResult score_candidates(
+        std::span<const int32_t> shared_prefix,
+        const std::vector<std::vector<int32_t>>& suffixes,
+        int32_t pos_tok,
+        int32_t neg_tok) const;
 
     // Isolated VulkanGraph step latency (ms/token).
     double bench_step_ms(int steps = 128) const;

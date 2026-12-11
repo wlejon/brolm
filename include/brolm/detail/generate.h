@@ -28,6 +28,10 @@
 #include <utility>
 #include <vector>
 
+namespace brolm {
+class VerifiedValidator;
+}
+
 namespace brolm::detail {
 
 // ─── Sampling ──────────────────────────────────────────────────────────────
@@ -52,6 +56,8 @@ struct GenerateOptions {
     SamplingParams sampling;
     bool           stop_on_eos        = true;     // stop when eos_id is sampled
     const Grammar* grammar            = nullptr;  // optional grammar constraint for logit masking
+    const brolm::VerifiedValidator* validator = nullptr;  // optional SMT field-level mid-generation masker
+    std::string    validator_context;             // optional JSON context of pre-bound fields for validator
     TokenCallback  on_token           = nullptr;  // optional token callback (returns false to stop)
     float          spec_accept_margin = 0.0f;     // >0: accept greedy draft tok if max_logit - logit[d] <= margin (respecting grammar)
     float          draft_stop_margin  = 0.0f;     // >0: stop extending draft window at j>=1 when top1-top2 draft margin < threshold
@@ -69,6 +75,10 @@ std::vector<int32_t> generate_speculative_dispatch(
     const std::function<std::string(int32_t)>& decode_fn,
     brolm::detail::TokenCallback callback);
 }  // namespace brolm::hf
+
+namespace brolm {
+class VerifiedValidator;
+}
 
 namespace brolm::detail {
 

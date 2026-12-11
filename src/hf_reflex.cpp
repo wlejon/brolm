@@ -760,24 +760,27 @@ std::vector<int32_t> ReflexModel::generate(
                               ? vocab_to_short_[static_cast<std::size_t>(eos_id)]
                               : -1;
     const bool has_grammar = opts.grammar != nullptr;
+    const bool has_validator = opts.validator != nullptr;
     const auto& sp = opts.sampling;
     const bool greedy = (sp.temperature <= 0.0f || sp.top_k == 1);
-    const bool fast_greedy = greedy && !has_grammar;
+    const bool fast_greedy = greedy && !has_grammar && !has_validator;
     auto effective_cb = callback ? callback : opts.on_token;
 
     std::mt19937_64 rng(sp.seed);
     Grammar g_state;
+    ValidatorStreamMasker val_masker(opts.validator, opts.validator_context);
     std::vector<std::string> owned_sl_pieces;
     const std::vector<std::string>* sl_pieces = shortlist_pieces;
     if (has_grammar) {
         g_state = opts.grammar->clone();
-        if (!sl_pieces) {
-            owned_sl_pieces.resize(static_cast<std::size_t>(V_short));
-            for (int i = 0; i < V_short; ++i) {
-                owned_sl_pieces[static_cast<std::size_t>(i)] = decode_fn ? decode_fn(shortlist_ids_[static_cast<std::size_t>(i)]) : std::string();
-            }
-            sl_pieces = &owned_sl_pieces;
+    }
+    if ((has_grammar || has_validator) && !sl_pieces) {
+        owned_sl_pieces.resize(static_cast<std::size_t>(V_short));
+        for (int i = 0; i < V_short; ++i) {
+            owned_sl_pieces[static_cast<std::size_t>(i)] =
+                decode_fn ? decode_fn(shortlist_ids_[static_cast<std::size_t>(i)]) : std::string();
         }
+        sl_pieces = &owned_sl_pieces;
     }
 
     // Multi-slot LRU prefix cache: pick the slot with the longest common prefix (>= 4),
@@ -851,6 +854,10 @@ std::vector<int32_t> ReflexModel::generate(
             }
             if (!brolm::detail::any_allowed(logits_s.data(), V_ext)) return -1;
         }
+        if (has_validator && val_masker.active() && sl_pieces) {
+            val_masker.mask_logits(logits_s.data(), V_short, *sl_pieces, rs.dyn_pieces);
+            if (!brolm::detail::any_allowed(logits_s.data(), V_ext)) return -1;
+        }
         float b1 = -std::numeric_limits<float>::infinity();
         float b2 = -std::numeric_limits<float>::infinity();
         for (int i = 0; i < V_ext; ++i) {
@@ -876,13 +883,14 @@ std::vector<int32_t> ReflexModel::generate(
         const int32_t tok = pick_token(sidx);
         if (tok < 0 || (stop && tok == eos_id)) break;
         std::string text;
-        if (has_grammar || effective_cb) {
+        if (has_grammar || has_validator || effective_cb) {
             const int32_t ex = resolve_ext_id(rs, tok);
             if (ex >= 0 && ex < V_short && sl_pieces) text = (*sl_pieces)[static_cast<std::size_t>(ex)];
             else if (ex >= V_short) text = rs.dyn_pieces[static_cast<std::size_t>(ex - V_short)];
             else if (decode_fn) text = decode_fn(tok);
         }
         if (has_grammar) g_state.accept(text);
+        if (has_validator) val_masker.accept(text);
         out.push_back(tok);
         if (effective_cb && !effective_cb(tok, text)) break;
         if (t + 1 >= opts.max_new_tokens) break;

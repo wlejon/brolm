@@ -409,6 +409,7 @@ inline std::vector<std::string> readStringArray(Value arr) {
 
 const brolm::Grammar* hostGrammarOf(Value v);  // native_lm_grammar.cpp
 Value makeGrammarValue(brolm::Grammar g);      // native_lm_grammar.cpp
+const brolm::VerifiedValidator* unwrapVerifiedValidator(Value v);  // native_lm_verified_validator.cpp
 
 inline brolm::qwen::GenerateOptions parseGenerateOptions(Value v) {
     brolm::qwen::GenerateOptions o;
@@ -453,6 +454,8 @@ inline brolm::qwen::GenerateOptions parseGenerateOptions(Value v) {
     // it in the job), and generation clones its state, so the template is
     // never advanced.
     o.grammar = hostGrammarOf(ev::getProperty(opts.get(), "grammar"));
+    o.validator = unwrapVerifiedValidator(ev::getProperty(opts.get(), "validator"));
+    propString(opts.get(), "validatorContext", o.validator_context);
     propFloat(opts.get(), "draftMargin", "draft_margin", o.spec_accept_margin);
     propFloat(opts.get(), "draftStopMargin", "draft_stop_margin", o.draft_stop_margin);
 

@@ -658,6 +658,11 @@ void decorateVerifiedValidator(ObjectBuilder& b) {
 
 }  // namespace
 
+const brolm::VerifiedValidator* unwrapVerifiedValidator(Value v) {
+    auto* w = hostValidatorPtr(v);
+    return w ? &w->validator : nullptr;
+}
+
 Value js_createVerifiedValidator(Value, std::span<const Value> a) {
     return buildValidatorInstance(a);
 }

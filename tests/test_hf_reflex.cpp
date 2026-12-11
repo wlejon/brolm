@@ -5,6 +5,7 @@
 
 #include "brolm/hf_reflex.h"
 #include "brolm/qwen_tokenizer.h"
+#include "brolm/verified_validator.h"
 #include "../tools/distill_copy_head.h"
 
 #include "brotensor/ops.h"
@@ -332,6 +333,128 @@ void test_copy_wk_next_gradcheck() {
     CHECK(worst_rel < 5e-4);
 }
 
+void test_score_candidates_parity(const fs::path& tmp) {
+    const fs::path dir = tmp / "reflex_batch_scorer";
+    write_tiny_reflex(dir, false, false);
+    auto m = brolm::hf::ReflexModel::load(dir.string());
+    CHECK(!m->has_copy_head());
+
+    std::vector<int32_t> prefix;
+    for (int i = 0; i < 24; ++i) prefix.push_back(1 + (i * 3) % 60);
+
+    std::vector<std::vector<int32_t>> suffixes(8);
+    for (int c = 0; c < 8; ++c) {
+        const int slen = 3 + c * 2;
+        for (int t = 0; t < slen; ++t) {
+            suffixes[static_cast<std::size_t>(c)].push_back(1 + ((c * 7 + t * 5) % 60));
+        }
+    }
+
+    const int32_t pos_tok = 5, neg_tok = 6;
+    const auto batched = m->score_candidates(prefix, suffixes, pos_tok, neg_tok);
+    CHECK(batched.margins.size() == 8);
+    CHECK(batched.scores.size() == 8);
+
+    // Compare against 8 independent serial prefill() calls
+    brolm::hf::ReflexState st;
+    m->reset(st, 128);
+    double max_diff = 0.0;
+    int ref_best = -1;
+    float ref_best_m = -1e30f;
+    for (int c = 0; c < 8; ++c) {
+        m->rewind(st, 0);
+        std::vector<int32_t> seq = prefix;
+        seq.insert(seq.end(), suffixes[static_cast<std::size_t>(c)].begin(),
+                   suffixes[static_cast<std::size_t>(c)].end());
+        int32_t idx = 0;
+        std::vector<float> logits;
+        m->prefill(st, seq.data(), static_cast<int>(seq.size()), false, idx, &logits);
+        const float ref_m = logits[static_cast<std::size_t>(pos_tok)] - logits[static_cast<std::size_t>(neg_tok)];
+        const double diff = std::abs(static_cast<double>(batched.margins[static_cast<std::size_t>(c)] - ref_m));
+        max_diff = std::max(max_diff, diff);
+        if (ref_m > ref_best_m) { ref_best_m = ref_m; ref_best = c; }
+    }
+    std::printf("score_candidates max_abs_diff = %.6g (best=%d ref=%d)\n", max_diff, batched.best_index, ref_best);
+    CHECK(max_diff < 1e-3);
+    CHECK(batched.best_index == ref_best);
+}
+
+void test_live_validator_masking(const fs::path& tmp) {
+    // Build a ReflexModel where token 1 = `{"min":10,"max":`, token 2 = `12` (illegal),
+    // token 3 = `15` (legal), token 4 = `20` (legal), token 5 = `}`, token 0 = EOS.
+    // We force lm_head_short logits strongly toward `{"min":10,"max":` -> `12` -> `}`
+    // when unconstrained, then verify `opts.validator` masks `12` mid-generation so
+    // the model picks `15` and passes `validator.validate_json(...)` on the first pass!
+    const fs::path dir = tmp / "reflex_smt_mask";
+    write_tiny_reflex(dir, false, false);
+    auto m = brolm::hf::ReflexModel::load(dir.string());
+
+    std::vector<std::string> sl_pieces(64, "x");
+    sl_pieces[0] = "";
+    sl_pieces[1] = "{\"min\":10,\"max\":";
+    sl_pieces[2] = "12";
+    sl_pieces[3] = "15";
+    sl_pieces[4] = "20";
+    sl_pieces[5] = "}";
+
+    brolm::VerifiedValidator val;
+    val.add_field(brolm::FieldConstraint::integer("min", 0, 20));
+    val.add_field(brolm::FieldConstraint::integer("max", 0, 20));
+    val.add_constraint("min < max && max % 5 == 0");
+
+    // Step 1: test ValidatorStreamMasker directly on synthetic logits where token 2 ("12") dominates
+    {
+        brolm::hf::ValidatorStreamMasker masker(&val, "");
+        CHECK(!masker.active());
+        masker.accept("{\"min\":10,\"max\":");
+        CHECK(masker.active());
+        std::vector<float> logits(64, -10.0f);
+        logits[2] = 9.0f;  // "12" (illegal)
+        logits[3] = 5.0f;  // "15" (legal)
+        logits[4] = 3.0f;  // "20" (legal)
+        logits[5] = 4.0f;  // "}" (illegal right now)
+        masker.mask_logits(logits.data(), 64, sl_pieces, {});
+        CHECK(!std::isfinite(logits[2]));
+        CHECK(!std::isfinite(logits[5]));
+        CHECK(logits[3] == 5.0f);
+        CHECK(logits[4] == 3.0f);
+        masker.accept("15}");
+        CHECK(!masker.active());
+    }
+
+    // Step 2: end-to-end ReflexModel::generate with opts.grammar + opts.validator!
+    // Grammar allows `{"min":10,"max":(12|15|20)}` (so syntactically 12 is allowed by grammar,
+    // while only 15 and 20 satisfy the SMT constraint `min < max && max % 5 == 0`!).
+    brolm::Grammar g = brolm::Grammar::choice({
+        "{\"min\":10,\"max\":12}",
+        "{\"min\":10,\"max\":15}",
+        "{\"min\":10,\"max\":20}",
+    });
+
+    auto dec_fn = [&](int32_t id) -> std::string {
+        return (id >= 0 && id < static_cast<int32_t>(sl_pieces.size())) ? sl_pieces[static_cast<std::size_t>(id)] : "";
+    };
+    brolm::detail::GenerateOptions go;
+    go.max_new_tokens = 6;
+    go.stop_on_eos = true;
+    go.sampling.temperature = 0.0f;
+    go.grammar = &g;
+    go.validator = &val;
+
+    // Try several prompts so even if a random prompt would prefer 12, the validator always yields valid JSON!
+    int valid_cnt = 0;
+    for (int trial = 0; trial < 4; ++trial) {
+        std::vector<int32_t> prompt = {10 + trial, 11 + trial, 12 + trial, 13 + trial, 14 + trial};
+        const auto gen = m->generate(prompt, 0, go, &sl_pieces, dec_fn);
+        std::string text;
+        for (int32_t id : gen) text += dec_fn(id);
+        const auto vr = val.validate_json(text);
+        if (vr.valid) ++valid_cnt;
+        CHECK(vr.valid);
+    }
+    std::printf("live validator masking: %d/4 first-pass SMT valid\n", valid_cnt);
+}
+
 }  // namespace
 
 int main() {
@@ -344,6 +467,8 @@ int main() {
     test_space_peer_ids(tmp);
     test_lru_prefix_cache_and_copy_next(tmp);
     test_copy_wk_next_gradcheck();
+    test_score_candidates_parity(tmp);
+    test_live_validator_masking(tmp);
 
     fs::remove_all(tmp, ec);
     if (g_fails == 0) {
