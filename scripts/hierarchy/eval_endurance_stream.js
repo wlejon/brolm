@@ -136,26 +136,35 @@ function resetCalcAndCharmap(mux, ext) {
 function sampleTelemetry(tick, ipcWindowAvgMs) {
   if (typeof __host !== 'undefined' && __host.gc) __host.gc();
   const mem = (typeof __host !== 'undefined' && __host.memory) ? __host.memory(false) : {};
-  let rssMB = 0;
-  let openFds = 0;
-  try {
-    const st = fs.readFileSync('/proc/self/status', 'utf-8');
-    const m = /^VmRSS:\s+(\d+)\s+kB/m.exec(st);
-    if (m) rssMB = Number(m[1]) / 1024.0;
-  } catch (_) {}
-  try {
-    openFds = fs.readdirSync('/proc/self/fd').length;
-  } catch (_) {}
+  let rssMB = (typeof mem.rssBytes === 'number' && mem.rssBytes > 0) ? (mem.rssBytes / 1048576.0) : 0;
+  let openFds = (typeof mem.openFds === 'number' && mem.openFds >= 0) ? mem.openFds : 0;
+  if (!rssMB) {
+    try {
+      const st = fs.readFileSync('/proc/self/status', 'utf-8');
+      const m = /^VmRSS:\s+(\d+)\s+kB/m.exec(st);
+      if (m) rssMB = Number(m[1]) / 1024.0;
+    } catch (_) {}
+  }
+  if (!openFds) {
+    try {
+      openFds = fs.readdirSync('/proc/self/fd').length;
+    } catch (_) {}
+  }
   const g = mem.gpu || {};
+  const tg = mem.tensorGpu || {};
   return {
     kind: 'telemetry',
     tick,
     rssMB: Number(rssMB.toFixed(2)),
+    rssPeakMB: Number(((mem.rssPeakBytes || 0) / 1048576).toFixed(2)),
     jsHeapMB: Number(((mem.jsHeapCommitted || 0) / 1048576).toFixed(2)),
     skiaResMB: Number(((mem.skiaResourceCache || 0) / 1048576).toFixed(2)),
     gpuDeviceMB: Number(((g.poolDeviceOnlyBytes || 0) / 1048576).toFixed(2)),
     gpuHostMB: Number(((g.poolHostVisibleBytes || 0) / 1048576).toFixed(2)),
     gpuAllocs: g.poolAllocations || 0,
+    tensorGpuMB: Number(((tg.usedBytes || 0) / 1048576).toFixed(2)),
+    tensorGpuBlocks: tg.blocks || 0,
+    tensorGraphLaunches: tg.graphLaunches || 0,
     openFds,
     ipcWindowAvgMs: Number((ipcWindowAvgMs || 0).toFixed(2)),
   };

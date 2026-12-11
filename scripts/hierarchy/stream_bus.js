@@ -46,10 +46,13 @@ function createStreamMultiplexer(bus) {
   let tickCount = 0;
 
   function updateCachedView(app, rawFull) {
-    const h = parseRevHeader(rawFull);
-    if (h.rev) revs[app] = h.rev;
     rawViews[app] = rawFull;
     const parsed = vb.parseView(rawFull);
+    if (parsed.rev && parsed.rev !== 'r0') revs[app] = parsed.rev;
+    else {
+      const h = parseRevHeader(rawFull);
+      if (h.rev) revs[app] = h.rev;
+    }
     parsedViews[app] = parsed;
     genericViews[app] = vb.formatGenericView(parsed);
     return parsed;
@@ -57,7 +60,7 @@ function createStreamMultiplexer(bus) {
 
   function init() {
     const t0 = wallNowMs();
-    const argvs = apps.map(() => ['view']);
+    const argvs = apps.map(() => ['view', '--json']);
     const replies = bus.batch ? bus.batch(apps, argvs) : apps.map(a => bus.view(a));
     for (let i = 0; i < apps.length; i++) {
       updateCachedView(apps[i], replies[i]);
@@ -65,11 +68,13 @@ function createStreamMultiplexer(bus) {
     return { initMs: wallNowMs() - t0, revs: Object.assign({}, revs) };
   }
 
-  // Pipelined @view --since=rN poll across all live windows simultaneously.
+  // Pipelined @view --since=rN --exclude-actor=clockwork poll across all live windows simultaneously.
   function tick() {
     const t0 = wallNowMs();
     tickCount++;
-    const argvs = apps.map(a => revs[a] ? ['view', '--since=' + revs[a]] : ['view']);
+    const argvs = apps.map(a => revs[a]
+      ? ['view', '--since=' + revs[a], '--exclude-actor=clockwork']
+      : ['view']);
     const replies = bus.batch ? bus.batch(apps, argvs) : apps.map((a, i) => bus.execCtl(a, argvs[i]));
     const changed = [];
 
@@ -77,7 +82,10 @@ function createStreamMultiplexer(bus) {
       const app = apps[i];
       const raw = String(replies[i] || '').trim();
       const h = parseRevHeader(raw);
-      if (h.unchanged) continue;
+      if (h.unchanged) {
+        if (h.rev) revs[app] = h.rev;
+        continue;
+      }
       if (!raw || raw === '@view =') continue;
       const prevRev = revs[app] || 'r0';
       if (h.rev) revs[app] = h.rev;
@@ -90,10 +98,10 @@ function createStreamMultiplexer(bus) {
       });
     }
 
-    // Refresh full view ONLY for apps whose revision actually changed (pipelined!)
+    // Refresh structured JSON view ONLY for apps whose revision actually changed (pipelined!)
     if (changed.length > 0) {
       const cApps = changed.map(d => d.app);
-      const cArgvs = cApps.map(() => ['view']);
+      const cArgvs = cApps.map(() => ['view', '--json']);
       const fulls = bus.batch ? bus.batch(cApps, cArgvs) : cApps.map(a => bus.view(a));
       for (let i = 0; i < changed.length; i++) {
         const app = changed[i].app;
@@ -111,8 +119,8 @@ function createStreamMultiplexer(bus) {
     };
   }
 
-  // Controller-owned bus adapter: every self-induced action advances revs[app] immediately so
-  // the controller never triggers an infinite loop on its own edits!
+  // Controller-owned bus adapter: stamps every action with --actor=clockwork AND advances revs[app]
+  // so both engine-side --exclude-actor=clockwork and local watermarks prevent self-echo loops.
   const controllerBus = {
     apps: apps.slice(),
     view(app) {
@@ -121,7 +129,7 @@ function createStreamMultiplexer(bus) {
       return raw;
     },
     act(app, op, handle, arg) {
-      const rawDiff = bus.act(app, op, handle, arg);
+      const rawDiff = bus.act(app, op, handle, arg, 'clockwork');
       const h = parseRevHeader(rawDiff);
       if (h.rev) revs[app] = h.rev;
       return rawDiff;
@@ -132,7 +140,7 @@ function createStreamMultiplexer(bus) {
   // revisions caused by the controller are absorbed cleanly.
   function absorbControllerState(targetApps) {
     const list = targetApps || apps;
-    const replies = bus.batch ? bus.batch(list, list.map(() => ['view'])) : list.map(a => bus.view(a));
+    const replies = bus.batch ? bus.batch(list, list.map(() => ['view', '--json'])) : list.map(a => bus.view(a));
     for (let i = 0; i < list.length; i++) {
       updateCachedView(list[i], replies[i]);
     }

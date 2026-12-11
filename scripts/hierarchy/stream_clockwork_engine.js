@@ -108,6 +108,8 @@ function loadStreamEnsemble(lm, hierarchyDir, streamDir) {
   const models = eng.loadHierarchy(lm, hierarchyDir, ['l1_act', 'l1_critic', 'l1_observe', 'l2_skill', 'l3_meta']);
   models.s0_gate = lm.loadReflex(streamDir + '/s0_gate');
   models.s2_tracker = lm.loadReflex(streamDir + '/s2_tracker');
+  if (models.s0_gate.model && typeof models.s0_gate.model.setCacheSlots === 'function') models.s0_gate.model.setCacheSlots(6);
+  if (models.s2_tracker.model && typeof models.s2_tracker.model.setCacheSlots === 'function') models.s2_tracker.model.setCacheSlots(6);
   return models;
 }
 

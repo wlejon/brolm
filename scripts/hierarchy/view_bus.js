@@ -32,8 +32,44 @@ function parseQuotedStrings(str) {
   return out;
 }
 
+function parseViewJson(rawOrObj) {
+  let obj = rawOrObj;
+  if (typeof obj === 'string') {
+    try { obj = JSON.parse(obj); } catch (_) { return { rev: 'r0', appId: '', windowTitle: '', items: [], enabledControls: [] }; }
+  }
+  if (!obj || typeof obj !== 'object') {
+    return { rev: 'r0', appId: '', windowTitle: '', items: [], enabledControls: [] };
+  }
+  const rev = obj.rev || 'r0';
+  const w0 = (Array.isArray(obj.windows) && obj.windows[0]) || {};
+  const appId = w0.appId || '';
+  const windowTitle = w0.title || '';
+  const items = [];
+  const enabledControls = [];
+  for (const it of (obj.items || [])) {
+    const rec = {
+      handle: it.handle || '',
+      role: it.role || '',
+      flags: it.flags || '',
+      name: it.name || '',
+      value: it.value === undefined ? null : it.value,
+      depth: it.depth || 0,
+      inDialog: !!it.inDialog,
+      scope: it.scope || 'main',
+    };
+    items.push(rec);
+    if (INTERACTIVE_ROLES.has(rec.role) && rec.flags.indexOf('!') < 0) {
+      enabledControls.push(rec);
+    }
+  }
+  return { rev, appId, windowTitle, items, enabledControls };
+}
+
 function parseView(rawView) {
-  const lines = String(rawView || '').split('\n');
+  if (rawView && typeof rawView === 'object') return parseViewJson(rawView);
+  const str = String(rawView || '');
+  if (str.trimStart().startsWith('{')) return parseViewJson(str);
+  const lines = str.split('\n');
   let rev = 'r0';
   let appId = '';
   let windowTitle = '';
@@ -263,20 +299,33 @@ function spawnLiveDesktop(apps, opts) {
   }
 
   // Wait for all live BRO_CONTROL sockets to come online and answer `view`
-  const hasNativeCtl = !!(globalThis.__host && typeof globalThis.__host.connectControl === 'function');
+  const hasBroCtl = !!(globalThis.bro && bro.ctl && bro.ctl.available);
+  const hasHostCtl = !hasBroCtl && !!(globalThis.__host && typeof globalThis.__host.connectControl === 'function');
+  const hasNativeCtl = hasBroCtl || hasHostCtl;
   const clients = {};
   const deadline = Date.now() + (o.startupTimeoutMs || 12000);
   const ready = new Set();
+
+  function openClient(sockPath) {
+    if (hasBroCtl) return bro.ctl.connect(sockPath);
+    if (hasHostCtl) return globalThis.__host.connectControl(sockPath);
+    return null;
+  }
+  function callClient(c, argv) {
+    if (hasBroCtl) return String(c.callSync(argv) || '');
+    return String(c.call(argv) || '');
+  }
+
   while (ready.size < apps.length && Date.now() < deadline) {
     for (const app of apps) {
       if (ready.has(app)) continue;
       if (!fs.existsSync(socks[app])) continue;
       try {
         if (hasNativeCtl) {
-          if (!clients[app]) clients[app] = globalThis.__host.connectControl(socks[app]);
+          if (!clients[app]) clients[app] = openClient(socks[app]);
           if (clients[app]) {
-            const v = String(clients[app].call('view') || '');
-            if (v.indexOf('@view') >= 0) ready.add(app);
+            const v = callClient(clients[app], ['view', '--json']);
+            if (v.indexOf('"rev"') >= 0 || v.indexOf('@view') >= 0) ready.add(app);
           }
         } else {
           const v = cp.execFileSync(ctlBin, ['-S', socks[app], 'view'], { encoding: 'utf-8' });
@@ -300,7 +349,7 @@ function spawnLiveDesktop(apps, opts) {
 
   function ensureClient(app) {
     if (!hasNativeCtl) return null;
-    if (!clients[app]) clients[app] = globalThis.__host.connectControl(socks[app]);
+    if (!clients[app] || clients[app].closed) clients[app] = openClient(socks[app]);
     return clients[app];
   }
 
@@ -311,14 +360,14 @@ function spawnLiveDesktop(apps, opts) {
       let c = ensureClient(app);
       if (c) {
         try {
-          const out = String(c.call(argv) || '').trim();
+          const out = callClient(c, argv).trim();
           return out || '@view =';
         } catch (e) {
           try { c.close(); } catch (_) {}
           clients[app] = null;
           c = ensureClient(app);
           if (c) {
-            const out = String(c.call(argv) || '').trim();
+            const out = callClient(c, argv).trim();
             return out || '@view =';
           }
         }
@@ -331,7 +380,17 @@ function spawnLiveDesktop(apps, opts) {
   }
 
   function batchCtl(appList, argvList) {
-    if (hasNativeCtl && typeof globalThis.__host.batchControl === 'function') {
+    if (hasBroCtl) {
+      const cList = appList.map(a => ensureClient(a));
+      const replies = bro.ctl.batchSync(cList, argvList);
+      const out = [];
+      for (let i = 0; i < appList.length; i++) {
+        const s = String((replies && replies[i]) || '').trim();
+        out.push(s || '@view =');
+      }
+      return out;
+    }
+    if (hasHostCtl && typeof globalThis.__host.batchControl === 'function') {
       const cList = appList.map(a => ensureClient(a));
       const replies = globalThis.__host.batchControl(cList, argvList);
       const out = [];
@@ -349,15 +408,20 @@ function spawnLiveDesktop(apps, opts) {
     socks,
     clients,
     hasNativeCtl,
+    hasBroCtl,
     execCtl,
     batch: batchCtl,
     view(app) {
+      return execCtl(app, ['view', '--json']);
+    },
+    viewText(app) {
       return execCtl(app, ['view']);
     },
-    act(app, op, handle, arg) {
-      if (op === 'click') return execCtl(app, ['click', handle]);
-      if (op === 'set') return execCtl(app, ['set', handle, arg == null ? '' : String(arg)]);
-      if (op === 'key') return execCtl(app, ['key', handle, arg || 'Enter']);
+    act(app, op, handle, arg, actorTag) {
+      const extra = actorTag ? ['--actor=' + actorTag] : [];
+      if (op === 'click') return execCtl(app, ['click', handle].concat(extra));
+      if (op === 'set') return execCtl(app, ['set', handle, arg == null ? '' : String(arg)].concat(extra));
+      if (op === 'key') return execCtl(app, ['key', handle, arg || 'Enter'].concat(extra));
       return '@view =';
     },
     shutdown() {
@@ -388,6 +452,7 @@ function makeLocalAdapter(ctlFn, appName) {
 module.exports = {
   INTERACTIVE_ROLES,
   parseView,
+  parseViewJson,
   cleanControlLabel,
   formatGenericView,
   summarizeDiff,

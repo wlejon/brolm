@@ -180,6 +180,9 @@ function loadHierarchy(lm, weightsDir, names) {
   const out = {};
   for (const nm of list) {
     out[nm] = lm.loadReflex(weightsDir + '/' + nm);
+    if (out[nm].model && typeof out[nm].model.setCacheSlots === 'function') {
+      out[nm].model.setCacheSlots(6);
+    }
   }
   return out;
 }
@@ -210,22 +213,50 @@ function runLevel1Actuate(models, grammars, bus, app, intent, opts) {
     const cands = vb.filterCandidates(parsed, failedHandles, intent.op, intent.target);
     if (!cands.length) break;
 
-    // Pairwise neural candidate scan with exact signed lastMargin scoring
+    // Batched shared-prefix neural candidate scan (ONE packed GPU varlen pass via scoreCandidates)
     let bestCtrl = cands[0];
     let bestScore = -1e9;
     let bestMargin = 0;
     let scanMs = 0;
-    for (let i = 0; i < cands.length; i++) {
-      const cand = cands[i];
-      const r = runSliver(models.l1_act, formatL1ActPrompt(intent.op, intent.target, cand), grammars.l1_act, 10);
-      scanMs += r.ms;
-      totalCalls++;
-      const m = Number.isFinite(r.margin) ? r.margin : 0;
-      const sc = (r.parsed && r.parsed.match) ? m : -m;
-      if (sc > bestScore) {
-        bestScore = sc;
-        bestMargin = m;
-        bestCtrl = cand;
+    if (cands.length > 1 && models.l1_act && models.l1_act.model &&
+        typeof models.l1_act.model.scoreCandidates === 'function') {
+      const tScan0 = wallNowMs();
+      const tok = models.l1_act.tokenizer;
+      const jsonLead = Array.from(tok.encode('{"match":'));
+      const fullIds = [];
+      for (let i = 0; i < cands.length; i++) {
+        const pids = Array.from(tok.encode(formatL1ActPrompt(intent.op, intent.target, cands[i])));
+        fullIds.push(pids.concat(jsonLead));
+      }
+      let lcp = fullIds[0].length - 1;
+      for (let i = 1; i < fullIds.length; i++) {
+        lcp = Math.min(lcp, fullIds[i].length - 1);
+        for (let k = 0; k < lcp; k++) {
+          if (fullIds[0][k] !== fullIds[i][k]) { lcp = k; break; }
+        }
+      }
+      const pref = fullIds[0].slice(0, lcp);
+      const sufs = fullIds.map(a => a.slice(lcp));
+      const sc = models.l1_act.model.scoreCandidates(pref, sufs, { posToken: 'true', negToken: 'false' });
+      scanMs = wallNowMs() - tScan0;
+      totalCalls += 1;
+      const bi = (sc && sc.bestIndex >= 0 && sc.bestIndex < cands.length) ? sc.bestIndex : 0;
+      bestCtrl = cands[bi];
+      bestScore = (sc && sc.margins && Number.isFinite(sc.margins[bi])) ? sc.margins[bi] : 0;
+      bestMargin = Math.abs(bestScore);
+    } else {
+      for (let i = 0; i < cands.length; i++) {
+        const cand = cands[i];
+        const r = runSliver(models.l1_act, formatL1ActPrompt(intent.op, intent.target, cand), grammars.l1_act, 10);
+        scanMs += r.ms;
+        totalCalls++;
+        const m = Number.isFinite(r.margin) ? r.margin : 0;
+        const sc = (r.parsed && r.parsed.match) ? m : -m;
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestMargin = m;
+          bestCtrl = cand;
+        }
       }
     }
     totalMs += scanMs;
