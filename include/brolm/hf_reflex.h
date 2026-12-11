@@ -125,7 +125,9 @@ private:
 
 class ReflexModel {
 public:
+    ~ReflexModel();
     static std::unique_ptr<ReflexModel> load(const std::string& dir);
+    void set_owned_temp_dir(std::string dir) { owned_temp_dir_ = std::move(dir); }
 
     const ReflexConfig& config() const { return cfg_; }
     brotensor::Device device() const { return dev_; }
@@ -200,6 +202,7 @@ private:
     brotensor::Dtype dt_ = brotensor::Dtype::FP16;
 
     brotensor::safetensors::File st_file_;
+    std::string owned_temp_dir_;
     const brotensor::safetensors::TensorView* tok_view_ = nullptr;  // host-mmap'd [V_short, D]
     const brotensor::safetensors::TensorView* ple_view_ = nullptr;  // host-mmap'd [ple_buckets, D]
 

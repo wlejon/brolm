@@ -657,7 +657,9 @@ std::unique_ptr<ReflexModel> ReflexTrainer::load_model() const {
                          ("brolm_reflex_live_" + std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
     save(tmp.string());
     bt::DeviceScope scope(dev_);
-    return ReflexModel::load(tmp.string());
+    auto model = ReflexModel::load(tmp.string());
+    if (model) model->set_owned_temp_dir(tmp.string());
+    return model;
 }
 
 }  // namespace brolm::hf

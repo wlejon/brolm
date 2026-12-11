@@ -192,6 +192,16 @@ std::string ReflexConfig::to_json() const {
     return ss.str();
 }
 
+ReflexModel::~ReflexModel() {
+    tok_view_ = nullptr;
+    ple_view_ = nullptr;
+    st_file_ = st::File{};
+    if (!owned_temp_dir_.empty()) {
+        std::error_code ec;
+        fs::remove_all(owned_temp_dir_, ec);
+    }
+}
+
 std::unique_ptr<ReflexModel> ReflexModel::load(const std::string& dir) {
     bt::init();
     const fs::path p(dir);
