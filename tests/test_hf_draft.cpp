@@ -923,7 +923,9 @@ void test_reflex_cudagraph_and_prefix_cache() {
     std::printf("  [reflex copy+graph+LCP] hit_b=%d hit_c=%d step_ms=%.4f parity=EXACT\n",
                 7, 10, step_ms);
     CHECK(std::isfinite(step_ms) && step_ms > 0.0);
-    fs::remove_all(rdir);
+    model.reset();  // Windows does not delete a file the model has open
+    std::error_code ec;
+    fs::remove_all(rdir, ec);
     std::printf("PASS test_reflex_cudagraph_and_prefix_cache\n");
 }
 
