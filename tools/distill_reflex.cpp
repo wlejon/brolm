@@ -89,8 +89,8 @@ struct LayerTrainW {
 };
 
 int run(int argc, char** argv) {
-    std::string teacher_dir = "/home/j/projects/brolm/weights/Qwen4-35B-A3B";
-    std::string out_dir = "/home/j/projects/brolm/weights/Qwen4-Reflex-Micro";
+    std::string teacher_dir = "weights/Qwen4-35B-A3B";
+    std::string out_dir = "weights/Qwen4-Reflex-Micro";
     int epochs = 36;
     int batch_size = 16;
     float lr_max = 1.5e-3f;

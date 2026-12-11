@@ -2,7 +2,7 @@
 // cache-resident ReflexModel slivers with configurable per-model layer depth (`name:layers`)
 // and Qwen4-35B-A3B projection cache (`teacher_init.safetensors`, `--reuse-init`).
 
-#include "distill_copy_head.h"
+#include "brolm/detail/reflex_copy_head.h"
 #include "distill_slivers_init.h"
 #include "distill_slivers_jsonl.h"
 

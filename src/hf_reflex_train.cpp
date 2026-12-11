@@ -10,7 +10,6 @@
 #include "brotensor/safetensors.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -575,24 +574,10 @@ ReflexTrainMetrics ReflexTrainer::train_step(
     return {loss_sum / static_cast<double>(K_act), K_act, step_};
 }
 
-void ReflexTrainer::save(const std::string& out_dir) const {
-    bt::DeviceScope scope(dev_);
-    const fs::path out_p(out_dir);
-    fs::create_directories(out_p);
-    {
-        std::ofstream cf(out_p / "config.json");
-        cf << cfg_.to_json();
-    }
-    const fs::path src_tok = fs::path(src_dir_) / "tokenizer.json";
-    const fs::path dst_tok = out_p / "tokenizer.json";
-    std::error_code ec;
-    if (fs::exists(src_tok) && (!fs::exists(dst_tok) || !fs::equivalent(src_tok, dst_tok, ec))) {
-        fs::copy_file(src_tok, dst_tok, fs::copy_options::overwrite_existing);
-    }
-
-    std::deque<std::vector<float>> f32_keep;
-    std::deque<std::vector<uint16_t>> f16_keep;
-    std::vector<st::WriteEntry> entries;
+void ReflexTrainer::build_entries(
+    std::deque<std::vector<float>>& f32_keep,
+    std::deque<std::vector<uint16_t>>& f16_keep,
+    std::vector<st::WriteEntry>& entries) const {
     auto add_f32 = [&](const std::string& name, const bt::Tensor& t, std::vector<int64_t> shape) {
         f32_keep.push_back(download_f32(t));
         entries.push_back({name, st::Dtype::F32, std::move(shape), f32_keep.back().data(), f32_keep.back().size() * 4});
@@ -648,18 +633,37 @@ void ReflexTrainer::save(const std::string& out_dir) const {
         entries.push_back({"copy_alt_short", st::Dtype::I32, {cfg_.shortlist_size},
                            alt_short_.data(), alt_short_.size() * sizeof(int32_t)});
     }
+}
+
+void ReflexTrainer::save(const std::string& out_dir) const {
+    bt::DeviceScope scope(dev_);
+    const fs::path out_p(out_dir);
+    fs::create_directories(out_p);
+    {
+        std::ofstream cf(out_p / "config.json");
+        cf << cfg_.to_json();
+    }
+    const fs::path src_tok = fs::path(src_dir_) / "tokenizer.json";
+    const fs::path dst_tok = out_p / "tokenizer.json";
+    std::error_code ec;
+    if (fs::exists(src_tok) && (!fs::exists(dst_tok) || !fs::equivalent(src_tok, dst_tok, ec))) {
+        fs::copy_file(src_tok, dst_tok, fs::copy_options::overwrite_existing);
+    }
+
+    std::deque<std::vector<float>> f32_keep;
+    std::deque<std::vector<uint16_t>> f16_keep;
+    std::vector<st::WriteEntry> entries;
+    build_entries(f32_keep, f16_keep, entries);
     st::write_file((out_p / "model.safetensors").string(), entries);
 }
 
 std::unique_ptr<ReflexModel> ReflexTrainer::load_model() const {
-    static std::atomic<uint64_t> seq{0};
-    const fs::path tmp = fs::temp_directory_path() /
-                         ("brolm_reflex_live_" + std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
-    save(tmp.string());
     bt::DeviceScope scope(dev_);
-    auto model = ReflexModel::load(tmp.string());
-    if (model) model->set_owned_temp_dir(tmp.string());
-    return model;
+    std::deque<std::vector<float>> f32_keep;
+    std::deque<std::vector<uint16_t>> f16_keep;
+    std::vector<st::WriteEntry> entries;
+    build_entries(f32_keep, f16_keep, entries);
+    return ReflexModel::from_entries(cfg_, entries);
 }
 
 }  // namespace brolm::hf

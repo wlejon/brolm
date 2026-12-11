@@ -169,6 +169,12 @@ void runAccessGateTests() {
          hidden / "b.safetensors"},
         {L + "loadLaya(" + js(hidden / "laya") + ")", hidden / "laya"},
         {L + "loadLaya({ path: " + js(hidden / "laya") + " })", hidden / "laya"},
+        {L + "loadReflex(" + js(hidden / "reflex") + ")", hidden / "reflex"},
+        {L + "loadReflex(" + js(ok / "reflex") + ", { tokenizerPath: " + js(hidden / "tok.json") + " })",
+         hidden / "tok.json"},
+        {L + "loadReflexTrainer(" + js(hidden / "reflex") + ")", hidden / "reflex"},
+        {L + "loadReflexTrainer(" + js(ok / "reflex") + ", { tokenizerPath: " + js(hidden / "tok.json") + " })",
+         hidden / "tok.json"},
     };
 
     // Refused: the gate's sentence, EACCES and the absolute path, before the
@@ -331,10 +337,18 @@ void runAccessGateTests() {
         std::vector<std::vector<float>> rbufs;
         std::vector<st::WriteEntry> rents;
         rbufs.reserve(16);
+        uint64_t rs_seed = 0xabcdef123456ULL;
+        auto next_rf = [&]() {
+            uint64_t z = (rs_seed += 0x9e3779b97f4a7c15ULL);
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            return (static_cast<float>((z ^ (z >> 31)) & 0xffffff) / static_cast<float>(0x1000000) * 2.0f - 1.0f) * 0.1f;
+        };
         auto add_rf = [&](const std::string& n, std::vector<int64_t> sh, bool ones = false) {
             int64_t tot = 1;
             for (auto d : sh) tot *= d;
-            rbufs.emplace_back(static_cast<size_t>(tot), ones ? 1.0f : 0.02f);
+            rbufs.emplace_back(static_cast<size_t>(tot), ones ? 1.0f : 0.0f);
+            if (!ones) for (float& v : rbufs.back()) v = next_rf();
             rents.push_back({n, st::Dtype::F32, sh, rbufs.back().data(), rbufs.back().size() * 4});
         };
         rents.push_back({"shortlist_ids", st::Dtype::I32, {16}, sl.data(), sl.size() * 4});
@@ -372,6 +386,7 @@ void runAccessGateTests() {
         "  if (rx.model.shortlistSize !== 16 || rx.model.numLayers !== 1) return 'reflex meta mismatch';\n"
         "  const rgen = Array.from(rx.model.generate(p, { maxNewTokens: 8, stopOnEos: false, sampling: { temperature: 0 } }));\n"
         "  if (rgen.length !== 8) return 'reflex gen len=' + rgen.length;\n"
+        "  if (!(rx.model.lastMargin > 0) || !(rx.model.lastMinMargin > 0)) return 'reflex greedy margin failed: ' + rx.model.lastMargin + '/' + rx.model.lastMinMargin;\n"
         "  const rg = bro.lm.Grammar.regex('[a-z]{2,4}');\n"
         "  const rgen2 = Array.from(rx.model.generate(p, { maxNewTokens: 4, stopOnEos: false, grammar: rg, sampling: { temperature: 0 } }));\n"
         "  if (rgen2.length < 1 || typeof rx.model.lastMargin !== 'number' || !(rx.model.lastMargin >= 0) || !(rx.model.lastMinMargin >= 0)) return 'reflex margin failed';\n"
@@ -384,9 +399,23 @@ void runAccessGateTests() {
         "  if (!(tm.loss > 0) || tm.step !== 1 || tm.activeTokens !== 2) return 'reflex trainStep failed';\n"
         "  const lm2 = trp.trainer.loadModel();\n"
         "  if (!lm2 || lm2.shortlistSize !== 16) return 'reflex trainer loadModel failed';\n"
+        "  globalThis._testReflexTrainer = trp.trainer;\n"
         "  return 'ok';\n"
         "})()");
-    fs::remove_all(froot, ec);
     GCHECK(res == "ok", "loadHf draft & loadReflex API test failed: " + res);
+
+    // Verify LMReflexTrainer.save honors the write access gate.
+    const fs::path deniedSave = froot / "denied_save";
+    ev::setAccessGate([denied = gatePath(deniedSave)](const ev::AccessRequest& req) -> std::string {
+        if (req.kind == ev::AccessKind::Write && std::string(req.subject).compare(0, denied.size(), denied) == 0) {
+            return "no files access: " + std::string(req.subject);
+        }
+        return "";
+    });
+    const std::string saveRes = syncJs("globalThis._testReflexTrainer.save(" + js(deniedSave) + ")");
+    GCHECK(saveRes == refusal(deniedSave), "trainer.save write gate -> " + saveRes);
+    ev::setAccessGate(nullptr);
+    bronze::eval::evalScript("delete globalThis._testReflexTrainer;");
+    fs::remove_all(froot, ec);
     std::cout << "  loadHf draftPath/draftStep/hasDraft & loadReflex [PASS]" << std::endl;
 }

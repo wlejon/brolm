@@ -126,8 +126,15 @@ private:
 class ReflexModel {
 public:
     ~ReflexModel();
+    ReflexModel(const ReflexModel&) = delete;
+    ReflexModel& operator=(const ReflexModel&) = delete;
+    ReflexModel(ReflexModel&&) = delete;
+    ReflexModel& operator=(ReflexModel&&) = delete;
+
     static std::unique_ptr<ReflexModel> load(const std::string& dir);
-    void set_owned_temp_dir(std::string dir) { owned_temp_dir_ = std::move(dir); }
+    static std::unique_ptr<ReflexModel> from_entries(
+        const ReflexConfig& cfg,
+        const std::vector<brotensor::safetensors::WriteEntry>& entries);
 
     const ReflexConfig& config() const { return cfg_; }
     brotensor::Device device() const { return dev_; }
@@ -167,7 +174,8 @@ public:
         std::span<const int32_t> shared_prefix,
         const std::vector<std::vector<int32_t>>& suffixes,
         int32_t pos_tok,
-        int32_t neg_tok) const;
+        int32_t neg_tok,
+        const std::vector<int32_t>* space_peers = nullptr) const;
 
     // Isolated VulkanGraph step latency (ms/token).
     double bench_step_ms(int steps = 128) const;
@@ -183,6 +191,9 @@ public:
 
 private:
     ReflexModel() = default;
+    void init_from_views(
+        const std::function<const brotensor::safetensors::TensorView*(std::string_view)>& find_view,
+        bool copy_host_embeds);
     void ensure_rope(int n) const;
     void gather_embed_f32(int32_t prev1, int32_t cur, float* dst_d) const;
     int32_t resolve_ext_id(const ReflexState& s, int32_t tid) const;
@@ -202,9 +213,12 @@ private:
     brotensor::Dtype dt_ = brotensor::Dtype::FP16;
 
     brotensor::safetensors::File st_file_;
-    std::string owned_temp_dir_;
-    const brotensor::safetensors::TensorView* tok_view_ = nullptr;  // host-mmap'd [V_short, D]
-    const brotensor::safetensors::TensorView* ple_view_ = nullptr;  // host-mmap'd [ple_buckets, D]
+    std::vector<uint8_t> owned_tok_bytes_;
+    std::vector<uint8_t> owned_ple_bytes_;
+    brotensor::safetensors::TensorView owned_tok_view_;
+    brotensor::safetensors::TensorView owned_ple_view_;
+    const brotensor::safetensors::TensorView* tok_view_ = nullptr;  // host-mmap'd or owned [V_short, D]
+    const brotensor::safetensors::TensorView* ple_view_ = nullptr;  // host-mmap'd or owned [ple_buckets, D]
 
     std::vector<int32_t> shortlist_ids_;
     std::vector<int32_t> vocab_to_short_;

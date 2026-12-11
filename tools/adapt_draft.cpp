@@ -119,9 +119,9 @@ std::vector<float> view_to_f32(const st::TensorView& v) {
 }
 
 int run(int argc, char** argv) {
-    std::string teacher_dir = "/home/j/projects/brolm/weights/Qwen4-35B-A3B";
-    std::string base_draft_dir = "/home/j/projects/brolm/weights/Qwen4-35B-A3B-draft";
-    std::string out_dir = "/home/j/projects/brolm/weights/Qwen4-35B-A3B-draft-bro";
+    std::string teacher_dir = "weights/Qwen4-35B-A3B";
+    std::string base_draft_dir = "weights/Qwen4-35B-A3B-draft";
+    std::string out_dir = "weights/Qwen4-35B-A3B-draft-bro";
     int steps = 180;
     int batch_size = 512;
     int adapt_gen_tokens = 96;
@@ -225,12 +225,12 @@ int run(int argc, char** argv) {
 
     // Also mix in 6 authentic bro doc/header slices (<= 256 tokens each) for authentic bro token coverage
     const std::vector<std::string> doc_files = {
-        "/home/j/projects/bro/AGENTS.md",
-        "/home/j/projects/bro/docs/lm-api.js",
-        "/home/j/projects/bro/docs/apps.md",
-        "/home/j/projects/brolm/include/brolm/hf.h",
-        "/home/j/projects/brolm/include/brolm/hf_reflex.h",
-        "/home/j/projects/brolm/src/api/native_lm_reflex.cpp",
+        "../bro/AGENTS.md",
+        "../bro/docs/lm-api.js",
+        "../bro/docs/apps.md",
+        "include/brolm/hf.h",
+        "include/brolm/hf_reflex.h",
+        "src/api/native_lm_reflex.cpp",
     };
     for (const auto& p : doc_files) {
         std::ifstream f(p);

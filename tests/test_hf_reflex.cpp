@@ -7,7 +7,7 @@
 #include "brolm/hf_reflex_train.h"
 #include "brolm/qwen_tokenizer.h"
 #include "brolm/verified_validator.h"
-#include "../tools/distill_copy_head.h"
+#include "brolm/detail/reflex_copy_head.h"
 
 #include "brotensor/ops.h"
 #include "brotensor/runtime.h"
@@ -239,6 +239,8 @@ void test_lru_prefix_cache_and_copy_next(const fs::path& tmp) {
         ref_r2[static_cast<std::size_t>(w)] =
             m->generate(prompts_round2[static_cast<std::size_t>(w)], 0, opts, nullptr, nullptr, nullptr, nullptr, nullptr, &peers);
         CHECK(m->last_prefix_hit() == 0);
+        CHECK(m->last_mean_margin() > 0.0);
+        CHECK(m->last_min_margin() > 0.0);
     }
 
     // Interleaved 5-window run with 6-slot LRU cache: round 1 populates 5 slots, round 2 hits ALL 5!
@@ -378,6 +380,38 @@ void test_score_candidates_parity(const fs::path& tmp) {
     std::printf("score_candidates max_abs_diff = %.6g (best=%d ref=%d)\n", max_diff, batched.best_index, ref_best);
     CHECK(max_diff < 1e-3);
     CHECK(batched.best_index == ref_best);
+
+    // Also verify copy-head + copy_wk_next score_candidates with OOV tokens & space_peers
+    const fs::path cdir = tmp / "reflex_batch_copy_scorer";
+    write_tiny_reflex(cdir, true, true);
+    auto cm = brolm::hf::ReflexModel::load(cdir.string());
+    CHECK(cm->has_copy_head());
+    CHECK(cm->has_copy_next());
+
+    std::vector<int32_t> peers(256, -1);
+    peers[70] = 71;
+    peers[71] = 70;
+    std::vector<int32_t> cpref = prefix;
+    cpref[10] = 70;
+    std::vector<std::vector<int32_t>> csufs = suffixes;
+    csufs[0].push_back(71);
+    csufs[2].push_back(70);
+    const auto cbatched = cm->score_candidates(cpref, csufs, pos_tok, neg_tok, &peers);
+    CHECK(cbatched.margins.size() == csufs.size());
+    double c_max_diff = 0.0;
+    int cref_best = -1;
+    float cref_best_m = -1e30f;
+    for (std::size_t c = 0; c < csufs.size(); ++c) {
+        std::vector<int32_t> full = cpref;
+        full.insert(full.end(), csufs[c].begin(), csufs[c].end());
+        const auto single = cm->score_candidates({}, {full}, pos_tok, neg_tok, &peers);
+        const float ref_m = single.margins[0];
+        c_max_diff = std::max(c_max_diff, std::abs(static_cast<double>(cbatched.margins[c] - ref_m)));
+        if (ref_m > cref_best_m) { cref_best_m = ref_m; cref_best = static_cast<int>(c); }
+    }
+    std::printf("score_candidates(copy+oov) max_abs_diff = %.6g (best=%d ref=%d)\n", c_max_diff, cbatched.best_index, cref_best);
+    CHECK(c_max_diff < 2e-3);
+    CHECK(cbatched.best_index == cref_best);
 }
 
 void test_live_validator_masking(const fs::path& tmp) {
@@ -421,6 +455,19 @@ void test_live_validator_masking(const fs::path& tmp) {
         CHECK(logits[4] == 3.0f);
         masker.accept("15}");
         CHECK(!masker.active());
+    }
+
+    // Step 1b: verify partial context_json without trailing delimiter is respected
+    {
+        brolm::hf::ValidatorStreamMasker masker(&val, "{\"min\":10");
+        masker.accept("{\"max\":");
+        CHECK(masker.active());
+        std::vector<float> logits(64, -10.0f);
+        logits[2] = 9.0f;  // "12" (illegal)
+        logits[3] = 5.0f;  // "15" (legal)
+        masker.mask_logits(logits.data(), 64, sl_pieces, {});
+        CHECK(!std::isfinite(logits[2]));
+        CHECK(logits[3] == 5.0f);
     }
 
     // Step 2: end-to-end ReflexModel::generate with opts.grammar + opts.validator!
@@ -502,12 +549,23 @@ void test_reflex_trainer_online_dagger(const fs::path& tmp) {
         CHECK(reloaded->has_copy_next() == with_copy);
 
         auto live = tr->load_model();
+        // Verify load_model() is purely in-memory and creates no /tmp/brolm_reflex_live_* dirs.
+        {
+            std::error_code tec;
+            int leaked = 0;
+            for (const auto& entry : fs::directory_iterator(fs::temp_directory_path(), tec)) {
+                if (entry.path().filename().string().rfind("brolm_reflex_live_", 0) == 0) ++leaked;
+            }
+            CHECK(leaked == 0);
+        }
         brolm::detail::GenerateOptions go;
         go.max_new_tokens = 4;
         go.stop_on_eos = false;
         go.sampling.temperature = 0.0f;
         const std::vector<int32_t> p(seqs[0].begin(), seqs[0].begin() + 7);
         CHECK(live->generate(p, 0, go) == reloaded->generate(p, 0, go));
+        CHECK(live->last_mean_margin() > 0.0);
+        CHECK(live->last_min_margin() > 0.0);
     }
 }
 

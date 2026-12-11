@@ -165,14 +165,15 @@ static void decorateReflexModel(ObjectBuilder& b) {
         int32_t negTok = resolveTok(ev::undefined(), " no");
         if (a.size() >= 3 && ev::isObject(a[2])) {
             ev::Persistent opts(a[2]);
-            Value pv = ev::getProperty(opts.get(), "posToken");
-            if (!ev::isUndefined(pv) && !ev::isNull(pv)) posTok = resolveTok(pv, " yes");
-            Value nv = ev::getProperty(opts.get(), "negToken");
-            if (!ev::isUndefined(nv) && !ev::isNull(nv)) negTok = resolveTok(nv, " no");
+            ev::Persistent pv(ev::getProperty(opts.get(), "posToken"));
+            if (!ev::isUndefined(pv.get()) && !ev::isNull(pv.get())) posTok = resolveTok(pv.get(), " yes");
+            ev::Persistent nv(ev::getProperty(opts.get(), "negToken"));
+            if (!ev::isUndefined(nv.get()) && !ev::isNull(nv.get())) negTok = resolveTok(nv.get(), " no");
         }
         try {
             brotensor::DeviceScope scope(w->device);
-            auto r = w->model->score_candidates(prefix, suffixes, posTok, negTok);
+            const std::vector<int32_t>* peers = w->tok ? &w->tok->space_peer_ids() : nullptr;
+            auto r = w->model->score_candidates(prefix, suffixes, posTok, negTok, peers);
             ObjectBuilder out;
             out.set("bestIndex", ev::fromDouble(r.best_index));
             out.set("scores", makeFloat32Array(r.scores.data(), r.scores.size()));
@@ -247,11 +248,11 @@ static void decorateReflexTrainer(ObjectBuilder& b) {
             if (!ev::isObject(ex.get())) continue;
             std::vector<int32_t> pids, tids;
             std::string pstr, tstr;
-            Value pv = ev::getProperty(ex.get(), "promptIds");
-            Value tv = ev::getProperty(ex.get(), "targetIds");
-            if (ev::isObject(pv) && ev::isObject(tv)) {
-                pids = readInt32Array(pv);
-                tids = readInt32Array(tv);
+            ev::Persistent pv(ev::getProperty(ex.get(), "promptIds"));
+            ev::Persistent tv(ev::getProperty(ex.get(), "targetIds"));
+            if (ev::isObject(pv.get()) && ev::isObject(tv.get())) {
+                pids = readInt32Array(pv.get());
+                tids = readInt32Array(tv.get());
             } else if (propString(ex.get(), "prompt", pstr) && propString(ex.get(), "target", tstr) && w->tok) {
                 pids = w->tok->encode(pstr);
                 tids = w->tok->encode(tstr);

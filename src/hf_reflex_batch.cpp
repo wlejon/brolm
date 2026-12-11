@@ -69,7 +69,7 @@ bool is_delim(char c) {
 }
 
 // Extract completed `"key": <int|bool>` fields from partial or complete JSON text.
-void extract_partial_fields(const std::string& text, brolm::FieldMap& out) {
+void extract_partial_fields(const std::string& text, brolm::FieldMap& out, bool allow_eof = false) {
     const std::size_t n = text.size();
     std::size_t i = 0;
     while (i < n) {
@@ -99,8 +99,8 @@ void extract_partial_fields(const std::string& text, brolm::FieldMap& out) {
         }
         const std::size_t vs = i;
         while (i < n && is_val_char(text[i])) ++i;
-        // Only treat the field as completed once a delimiter follows it (or full JSON ended with '}').
-        if (i > vs && i < n && is_delim(text[i])) {
+        // Only treat the field as completed once a delimiter follows it (or at EOF when allow_eof).
+        if (i > vs && (allow_eof ? (i == n || is_delim(text[i])) : (i < n && is_delim(text[i])))) {
             const std::string val = text.substr(vs, i - vs);
             if (val == "true") {
                 out[key] = 1;
@@ -149,7 +149,8 @@ CandidateScoreResult ReflexModel::score_candidates(
     std::span<const int32_t> shared_prefix,
     const std::vector<std::vector<int32_t>>& suffixes,
     int32_t pos_tok,
-    int32_t neg_tok) const {
+    int32_t neg_tok,
+    const std::vector<int32_t>* space_peers) const {
     brolm::detail::ModelGateGuard<ReflexModel> gate(const_cast<ReflexModel&>(*this), 0);
     CandidateScoreResult res;
     const int N = static_cast<int>(suffixes.size());
@@ -163,19 +164,40 @@ CandidateScoreResult ReflexModel::score_candidates(
     res.margins.resize(static_cast<std::size_t>(N), 0.0f);
 
     if (has_copy_head_) {
-        // Copy-head models mix context copy attention on host; evaluate with exact serial prefill.
+        // Copy-head models mix context copy attention on host; intern OOV tokens
+        // across prefix + candidates and reuse shared prefix KV/copy state.
+        const int P = static_cast<int>(shared_prefix.size());
         ReflexState st;
         int max_len = 0;
-        for (const auto& suf : suffixes) max_len = std::max(max_len, static_cast<int>(shared_prefix.size() + suf.size()));
+        std::size_t total_toks = shared_prefix.size();
+        for (const auto& suf : suffixes) {
+            const int li = P + static_cast<int>(suf.size());
+            if (li <= 0) fail_batch("score_candidates: empty candidate sequence");
+            max_len = std::max(max_len, li);
+            total_toks += suf.size();
+        }
+        std::vector<int32_t> all_ids;
+        all_ids.reserve(total_toks);
+        all_ids.insert(all_ids.end(), shared_prefix.begin(), shared_prefix.end());
+        for (const auto& suf : suffixes) all_ids.insert(all_ids.end(), suf.begin(), suf.end());
+
         reset(st, std::max(max_len + 8, 64));
+        prepare_prompt_oov(st, all_ids, nullptr, nullptr, nullptr, space_peers);
+
         std::vector<float> logits;
         int32_t dummy = 0;
+        const int reuse = std::max(0, P - 1);
+        if (reuse > 0) {
+            prefill(st, shared_prefix.data(), reuse, false, dummy, nullptr);
+        }
+        std::vector<int32_t> tail;
         for (int i = 0; i < N; ++i) {
-            rewind(st, 0);
-            std::vector<int32_t> seq(shared_prefix.begin(), shared_prefix.end());
-            seq.insert(seq.end(), suffixes[static_cast<std::size_t>(i)].begin(), suffixes[static_cast<std::size_t>(i)].end());
-            if (seq.empty()) fail_batch("score_candidates: empty sequence");
-            prefill(st, seq.data(), static_cast<int>(seq.size()), false, dummy, &logits);
+            rewind(st, reuse);
+            tail.clear();
+            if (P > reuse) tail.push_back(shared_prefix[static_cast<std::size_t>(reuse)]);
+            const auto& suf = suffixes[static_cast<std::size_t>(i)];
+            tail.insert(tail.end(), suf.begin(), suf.end());
+            prefill(st, tail.data(), static_cast<int>(tail.size()), false, dummy, &logits);
             const float m = logits[static_cast<std::size_t>(pos_s)] - logits[static_cast<std::size_t>(neg_s)];
             res.margins[static_cast<std::size_t>(i)] = m;
             res.scores[static_cast<std::size_t>(i)] = 1.0f / (1.0f + std::exp(-m));
@@ -306,7 +328,7 @@ ValidatorStreamMasker::ValidatorStreamMasker(const brolm::VerifiedValidator* val
     : validator_(validator) {
     if (!validator_ || context_json.empty()) return;
     brolm::FieldMap fm;
-    extract_partial_fields(context_json, fm);
+    extract_partial_fields(context_json, fm, /*allow_eof=*/true);
     // Also parse via brotensor::json when context_json is a well-formed JSON object
     try {
         const auto root = bt::json::parse(context_json);

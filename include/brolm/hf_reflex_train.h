@@ -11,6 +11,7 @@
 #include "brotensor/tensor.h"
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -66,6 +67,10 @@ private:
     };
 
     void register_slot(brotensor::Tensor& w, brotensor::Tensor& g, bool decay);
+    void build_entries(
+        std::deque<std::vector<float>>& f32_keep,
+        std::deque<std::vector<uint16_t>>& f16_keep,
+        std::vector<brotensor::safetensors::WriteEntry>& entries) const;
 
     ReflexConfig cfg_;
     ReflexTrainConfig tcfg_;

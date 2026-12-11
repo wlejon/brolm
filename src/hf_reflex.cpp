@@ -20,6 +20,8 @@
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
+#include <unordered_map>
 
 namespace brolm::hf {
 
@@ -58,28 +60,30 @@ void lin(const bt::Tensor& W, const bt::Tensor& X, bt::Tensor& Y) {
     brolm::detail::linear_batched(W, nullptr, X, Y);
 }
 
-bt::Tensor upload_f32_vec(const st::File& f, const std::string& name, int len, bt::Device dev) {
-    const st::TensorView& v = f.get(name);
-    if (v.numel() != len) fail("tensor '" + name + "' wrong length");
-    std::vector<float> h(static_cast<std::size_t>(len));
+void read_view_f32_checked(const st::TensorView& v, int expected_len, float* dst) {
+    if (v.numel() != expected_len) fail("tensor '" + v.name + "' wrong length");
     if (v.dtype == st::Dtype::F32) {
-        std::memcpy(h.data(), v.data, h.size() * 4);
+        std::memcpy(dst, v.data, static_cast<std::size_t>(expected_len) * 4);
     } else if (v.dtype == st::Dtype::F16) {
         const auto* s = reinterpret_cast<const uint16_t*>(v.data);
-        for (int i = 0; i < len; ++i) h[static_cast<std::size_t>(i)] = bt::fp16_bits_to_fp32(s[i]);
+        for (int i = 0; i < expected_len; ++i) dst[i] = bt::fp16_bits_to_fp32(s[i]);
     } else if (v.dtype == st::Dtype::BF16) {
         const auto* s = reinterpret_cast<const uint16_t*>(v.data);
-        for (int i = 0; i < len; ++i) h[static_cast<std::size_t>(i)] = bt::bf16_bits_to_fp32(s[i]);
+        for (int i = 0; i < expected_len; ++i) dst[i] = bt::bf16_bits_to_fp32(s[i]);
     } else {
-        fail("tensor '" + name + "' unsupported dtype");
+        fail("tensor '" + v.name + "' unsupported dtype");
     }
+}
+
+bt::Tensor upload_f32_vec(const st::TensorView& v, int len, bt::Device dev) {
+    std::vector<float> h(static_cast<std::size_t>(len));
+    read_view_f32_checked(v, len, h.data());
     return bt::Tensor::from_host_on(dev, h.data(), len, 1);
 }
 
-bt::Tensor upload_mat(const st::File& f, const std::string& name, int rows, int cols, bt::Device dev,
+bt::Tensor upload_mat(const st::TensorView& v, int rows, int cols, bt::Device dev,
                       bt::Dtype dt, bool quant_q4k) {
-    const st::TensorView& v = f.get(name);
-    if (v.numel() != static_cast<int64_t>(rows) * cols) fail("tensor '" + name + "' wrong shape");
+    if (v.numel() != static_cast<int64_t>(rows) * cols) fail("tensor '" + v.name + "' wrong shape");
     bt::Tensor tmp;
     {
         bt::DeviceScope scope(dev);
@@ -196,10 +200,6 @@ ReflexModel::~ReflexModel() {
     tok_view_ = nullptr;
     ple_view_ = nullptr;
     st_file_ = st::File{};
-    if (!owned_temp_dir_.empty()) {
-        std::error_code ec;
-        fs::remove_all(owned_temp_dir_, ec);
-    }
 }
 
 std::unique_ptr<ReflexModel> ReflexModel::load(const std::string& dir) {
@@ -214,71 +214,125 @@ std::unique_ptr<ReflexModel> ReflexModel::load(const std::string& dir) {
     m->dt_ = brolm::compute_dtype();
     m->st_file_ = st::File::open((p / "model.safetensors").string());
     const st::File& sf = m->st_file_;
+    m->init_from_views([&](std::string_view name) { return sf.find(name); }, false);
+    return m;
+}
 
-    const st::TensorView& slv = sf.get("shortlist_ids");
-    if (slv.dtype != st::Dtype::I32 || slv.numel() != cfg.shortlist_size)
+std::unique_ptr<ReflexModel> ReflexModel::from_entries(
+    const ReflexConfig& cfg,
+    const std::vector<st::WriteEntry>& entries) {
+    bt::init();
+    if (cfg.heads * cfg.head_dim != cfg.hidden) fail("heads * head_dim != hidden");
+
+    std::unordered_map<std::string_view, st::TensorView> views;
+    views.reserve(entries.size());
+    for (const auto& e : entries) {
+        st::TensorView tv;
+        tv.name = e.name;
+        tv.dtype = e.dtype;
+        tv.shape = e.shape;
+        tv.data = static_cast<const uint8_t*>(e.host_data);
+        tv.nbytes = e.bytes;
+        views.emplace(e.name, std::move(tv));
+    }
+
+    std::unique_ptr<ReflexModel> m(new ReflexModel());
+    m->cfg_ = cfg;
+    m->dev_ = bt::default_device();
+    m->dt_ = brolm::compute_dtype();
+    m->init_from_views(
+        [&](std::string_view name) -> const st::TensorView* {
+            auto it = views.find(name);
+            return it != views.end() ? &it->second : nullptr;
+        },
+        true);
+    return m;
+}
+
+void ReflexModel::init_from_views(
+    const std::function<const st::TensorView*(std::string_view)>& find_view,
+    bool copy_host_embeds) {
+    auto req = [&](std::string_view name) -> const st::TensorView& {
+        const st::TensorView* v = find_view(name);
+        if (!v) fail("missing tensor '" + std::string(name) + "'");
+        return *v;
+    };
+
+    const st::TensorView& slv = req("shortlist_ids");
+    if (slv.dtype != st::Dtype::I32 || slv.numel() != cfg_.shortlist_size)
         fail("shortlist_ids must be I32 of length shortlist_size");
-    m->shortlist_ids_.resize(static_cast<std::size_t>(cfg.shortlist_size));
-    std::memcpy(m->shortlist_ids_.data(), slv.data, m->shortlist_ids_.size() * sizeof(int32_t));
-    m->vocab_to_short_.assign(static_cast<std::size_t>(cfg.vocab_size), -1);
-    for (int i = 0; i < cfg.shortlist_size; ++i) {
-        const int32_t vid = m->shortlist_ids_[static_cast<std::size_t>(i)];
-        if (vid < 0 || vid >= cfg.vocab_size) fail("shortlist_ids out of vocab range");
-        m->vocab_to_short_[static_cast<std::size_t>(vid)] = i;
+    shortlist_ids_.resize(static_cast<std::size_t>(cfg_.shortlist_size));
+    std::memcpy(shortlist_ids_.data(), slv.data, shortlist_ids_.size() * sizeof(int32_t));
+    vocab_to_short_.assign(static_cast<std::size_t>(cfg_.vocab_size), -1);
+    for (int i = 0; i < cfg_.shortlist_size; ++i) {
+        const int32_t vid = shortlist_ids_[static_cast<std::size_t>(i)];
+        if (vid < 0 || vid >= cfg_.vocab_size) fail("shortlist_ids out of vocab range");
+        vocab_to_short_[static_cast<std::size_t>(vid)] = i;
     }
 
-    const int D = cfg.hidden, I = cfg.intermediate;
-    m->tok_view_ = &sf.get("tok_embed.weight");
-    if (m->tok_view_->numel() != static_cast<int64_t>(cfg.shortlist_size) * D)
+    const int D = cfg_.hidden, I = cfg_.intermediate;
+    const st::TensorView& tv = req("tok_embed.weight");
+    if (tv.numel() != static_cast<int64_t>(cfg_.shortlist_size) * D)
         fail("tok_embed.weight shape mismatch");
-    if (cfg.ple_buckets > 0) {
-        m->ple_view_ = &sf.get("ple_table.weight");
-        if (m->ple_view_->numel() != static_cast<int64_t>(cfg.ple_buckets) * D)
+    if (copy_host_embeds) {
+        owned_tok_bytes_.assign(tv.data, tv.data + tv.nbytes);
+        owned_tok_view_ = tv;
+        owned_tok_view_.data = owned_tok_bytes_.data();
+        tok_view_ = &owned_tok_view_;
+    } else {
+        tok_view_ = &tv;
+    }
+    if (cfg_.ple_buckets > 0) {
+        const st::TensorView& pv = req("ple_table.weight");
+        if (pv.numel() != static_cast<int64_t>(cfg_.ple_buckets) * D)
             fail("ple_table.weight shape mismatch");
+        if (copy_host_embeds) {
+            owned_ple_bytes_.assign(pv.data, pv.data + pv.nbytes);
+            owned_ple_view_ = pv;
+            owned_ple_view_.data = owned_ple_bytes_.data();
+            ple_view_ = &owned_ple_view_;
+        } else {
+            ple_view_ = &pv;
+        }
     }
 
-    m->layers_.resize(static_cast<std::size_t>(cfg.layers));
-    for (int i = 0; i < cfg.layers; ++i) {
+    layers_.resize(static_cast<std::size_t>(cfg_.layers));
+    for (int i = 0; i < cfg_.layers; ++i) {
         const std::string pre = "layers." + std::to_string(i) + ".";
-        ReflexLayerW& lw = m->layers_[static_cast<std::size_t>(i)];
-        lw.ln1_g = upload_f32_vec(sf, pre + "ln1.weight", D, m->dev_);
-        lw.w_qkv = upload_mat(sf, pre + "qkv.weight", 3 * D, D, m->dev_, m->dt_, true);
-        lw.w_o = upload_mat(sf, pre + "o.weight", D, D, m->dev_, m->dt_, true);
-        lw.ln2_g = upload_f32_vec(sf, pre + "ln2.weight", D, m->dev_);
-        lw.w_gate_up = upload_mat(sf, pre + "gate_up.weight", 2 * I, D, m->dev_, m->dt_, true);
-        lw.w_down = upload_mat(sf, pre + "down.weight", D, I, m->dev_, m->dt_, true);
+        ReflexLayerW& lw = layers_[static_cast<std::size_t>(i)];
+        lw.ln1_g = upload_f32_vec(req(pre + "ln1.weight"), D, dev_);
+        lw.w_qkv = upload_mat(req(pre + "qkv.weight"), 3 * D, D, dev_, dt_, true);
+        lw.w_o = upload_mat(req(pre + "o.weight"), D, D, dev_, dt_, true);
+        lw.ln2_g = upload_f32_vec(req(pre + "ln2.weight"), D, dev_);
+        lw.w_gate_up = upload_mat(req(pre + "gate_up.weight"), 2 * I, D, dev_, dt_, true);
+        lw.w_down = upload_mat(req(pre + "down.weight"), D, I, dev_, dt_, true);
     }
-    m->final_g_ = upload_f32_vec(sf, "final_norm.weight", D, m->dev_);
-    m->w_head_short_ = upload_mat(sf, "lm_head_short.weight", cfg.shortlist_size, D, m->dev_, m->dt_, true);
+    final_g_ = upload_f32_vec(req("final_norm.weight"), D, dev_);
+    w_head_short_ = upload_mat(req("lm_head_short.weight"), cfg_.shortlist_size, D, dev_, dt_, true);
 
-    if (const st::TensorView* cwq = sf.find("copy_wq")) {
+    if (const st::TensorView* cwq = find_view("copy_wq")) {
         if (cwq->shape.size() != 2 || cwq->shape[1] != D) fail("copy_wq shape mismatch");
         const int Dc = static_cast<int>(cwq->shape[0]);
-        m->has_copy_head_ = true;
-        m->copy_dim_ = Dc;
-        m->copy_wk_ = upload_mat(sf, "copy_wk", Dc, D, m->dev_, m->dt_, false);
-        m->copy_wk_prev_ = upload_mat(sf, "copy_wk_prev", Dc, D, m->dev_, m->dt_, false);
-        if (const st::TensorView* v_wkn = sf.find("copy_wk_next")) {
-            if (v_wkn->numel() != static_cast<int64_t>(Dc) * D) fail("copy_wk_next shape mismatch");
-            m->has_copy_next_ = true;
-            m->copy_wk_next_ = upload_mat(sf, "copy_wk_next", Dc, D, m->dev_, m->dt_, false);
+        has_copy_head_ = true;
+        copy_dim_ = Dc;
+        const st::TensorView& v_wk = req("copy_wk");
+        const st::TensorView& v_wkp = req("copy_wk_prev");
+        const st::TensorView& v_wg = req("copy_wg");
+        const st::TensorView* v_ws = find_view("copy_ws");
+        copy_wk_ = upload_mat(v_wk, Dc, D, dev_, dt_, false);
+        copy_wk_prev_ = upload_mat(v_wkp, Dc, D, dev_, dt_, false);
+        if (const st::TensorView* v_wkn = find_view("copy_wk_next")) {
+            has_copy_next_ = true;
+            copy_wk_next_ = upload_mat(*v_wkn, Dc, D, dev_, dt_, false);
         }
-        const st::TensorView& v_wk = sf.get("copy_wk");
-        const st::TensorView& v_wkp = sf.get("copy_wk_prev");
-        const st::TensorView& v_wg = sf.get("copy_wg");
-        const st::TensorView* v_ws = sf.find("copy_ws");
-        if (v_wk.numel() != static_cast<int64_t>(Dc) * D ||
-            v_wkp.numel() != static_cast<int64_t>(Dc) * D ||
-            v_wg.numel() != D) {
-            fail("copy head weight shape mismatch");
-        }
-        m->has_copy_strip_ = (v_ws != nullptr);
+        if (v_wg.numel() != D) fail("copy_wg shape mismatch");
+        has_copy_strip_ = (v_ws != nullptr);
         if (v_ws && v_ws->numel() != D) fail("copy_ws shape mismatch");
-        m->copy_proj_rows_ = 3 * Dc + 1 + (m->has_copy_strip_ ? 1 : 0);
+        copy_proj_rows_ = 3 * Dc + 1 + (has_copy_strip_ ? 1 : 0);
 
         // Stack [copy_wk; copy_wk_prev; copy_wq; copy_wg; (copy_ws)] into ONE fused matrix
         // so single-token decode runs inside a single captured CudaGraph/VulkanGraph!
-        std::vector<float> wall_h(static_cast<std::size_t>(m->copy_proj_rows_) * D);
+        std::vector<float> wall_h(static_cast<std::size_t>(copy_proj_rows_) * D);
         auto copy_view_rows = [&](const st::TensorView& src, int rows, int dst_row0) {
             for (int r = 0; r < rows; ++r) {
                 add_row_from_view(&src, r, D, wall_h.data() + static_cast<std::size_t>(dst_row0 + r) * D, false);
@@ -289,59 +343,38 @@ std::unique_ptr<ReflexModel> ReflexModel::load(const std::string& dir) {
         copy_view_rows(*cwq, Dc, 2 * Dc);
         copy_view_rows(v_wg, 1, 3 * Dc);
         if (v_ws) copy_view_rows(*v_ws, 1, 3 * Dc + 1);
-        m->copy_wall_ = bt::Tensor::empty_on(m->dev_, m->copy_proj_rows_, D, m->dt_);
+        copy_wall_ = bt::Tensor::empty_on(dev_, copy_proj_rows_, D, dt_);
         std::vector<uint16_t> tmp16;
-        pack_host_f32_to_dt(wall_h.data(), m->copy_proj_rows_ * D, m->dt_, m->copy_wall_, tmp16);
+        pack_host_f32_to_dt(wall_h.data(), copy_proj_rows_ * D, dt_, copy_wall_, tmp16);
 
-        if (const st::TensorView* cbg = sf.find("copy_bg")) {
-            if (cbg->dtype == st::Dtype::F32) {
-                std::memcpy(&m->copy_bg_, cbg->data, sizeof(float));
-            } else if (cbg->dtype == st::Dtype::F16) {
-                uint16_t bits = 0;
-                std::memcpy(&bits, cbg->data, sizeof(uint16_t));
-                m->copy_bg_ = bt::fp16_bits_to_fp32(bits);
+        if (const st::TensorView* cbg = find_view("copy_bg")) read_view_f32_checked(*cbg, 1, &copy_bg_);
+        copy_alt_short_.assign(static_cast<std::size_t>(cfg_.shortlist_size), -1);
+        if (const st::TensorView* calt = find_view("copy_alt_short")) {
+            if (calt->dtype == st::Dtype::I32 && calt->numel() == cfg_.shortlist_size) {
+                std::memcpy(copy_alt_short_.data(), calt->data, copy_alt_short_.size() * sizeof(int32_t));
             }
         }
-        m->copy_alt_short_.assign(static_cast<std::size_t>(cfg.shortlist_size), -1);
-        if (const st::TensorView* calt = sf.find("copy_alt_short")) {
-            if (calt->dtype == st::Dtype::I32 && calt->numel() == cfg.shortlist_size) {
-                std::memcpy(m->copy_alt_short_.data(), calt->data, m->copy_alt_short_.size() * sizeof(int32_t));
-            }
+        if (has_copy_strip_) {
+            if (const st::TensorView* cbs = find_view("copy_bs")) read_view_f32_checked(*cbs, 1, &copy_bs_);
         }
-        if (m->has_copy_strip_) {
-            if (const st::TensorView* cbs = sf.find("copy_bs")) {
-                if (cbs->dtype == st::Dtype::F32) std::memcpy(&m->copy_bs_, cbs->data, sizeof(float));
-            }
+        if (const st::TensorView* cind = find_view("copy_ind")) {
+            float ind2[2] = {0.0f, 0.0f};
+            read_view_f32_checked(*cind, 2, ind2);
+            copy_ind_a1_ = ind2[0];
+            copy_ind_a2_ = ind2[1];
         }
-        if (const st::TensorView* cind = sf.find("copy_ind")) {
-            if (cind->dtype == st::Dtype::F32 && cind->numel() == 2) {
-                float ind2[2] = {0.0f, 0.0f};
-                std::memcpy(ind2, cind->data, sizeof(ind2));
-                m->copy_ind_a1_ = ind2[0];
-                m->copy_ind_a2_ = ind2[1];
-            }
-        }
-        m->copy_wrg_.assign(static_cast<std::size_t>(Dc), 0.0f);
-        if (const st::TensorView* cwrg = sf.find("copy_wrg")) {
-            if (cwrg->dtype == st::Dtype::F32 && cwrg->numel() == Dc) {
-                std::memcpy(m->copy_wrg_.data(), cwrg->data, m->copy_wrg_.size() * sizeof(float));
-            }
-        }
-        if (const st::TensorView* cwa = sf.find("copy_walign")) {
-            if (cwa->dtype == st::Dtype::F32 && cwa->numel() == 1) {
-                std::memcpy(&m->copy_walign_, cwa->data, sizeof(float));
-            }
-        }
+        copy_wrg_.assign(static_cast<std::size_t>(Dc), 0.0f);
+        if (const st::TensorView* cwrg = find_view("copy_wrg")) read_view_f32_checked(*cwrg, Dc, copy_wrg_.data());
+        if (const st::TensorView* cwa = find_view("copy_walign")) read_view_f32_checked(*cwa, 1, &copy_walign_);
     }
 
-    const int half = cfg.head_dim / 2;
-    m->inv_freq_.resize(static_cast<std::size_t>(half));
+    const int half = cfg_.head_dim / 2;
+    inv_freq_.resize(static_cast<std::size_t>(half));
     for (int i = 0; i < half; ++i) {
-        m->inv_freq_[static_cast<std::size_t>(i)] =
-            static_cast<float>(std::pow(static_cast<double>(cfg.rope_theta), -2.0 * i / cfg.head_dim));
+        inv_freq_[static_cast<std::size_t>(i)] =
+            static_cast<float>(std::pow(static_cast<double>(cfg_.rope_theta), -2.0 * i / cfg_.head_dim));
     }
     bt::sync_all();
-    return m;
 }
 
 void ReflexModel::ensure_rope(int n) const {
@@ -605,7 +638,7 @@ void ReflexModel::prefill(ReflexState& s, const int32_t* ids, int L, bool greedy
     bt::rms_norm_forward(last_u, final_g_, cfg_.rms_norm_eps, s.p_x);
     bt::Tensor logits;
     lin(w_head_short_, s.p_x, logits);
-    if (greedy_argmax) {
+    if (greedy_argmax || !out_logits_short) {
         bt::argmax_rows(logits, s.argmax_d);
         s.argmax_d.copy_to_host_raw(&out_short_idx, sizeof(int32_t));
     }
@@ -729,7 +762,7 @@ void ReflexModel::step(ReflexState& s, int32_t tok_id, bool greedy_argmax,
         return;
     }
 
-    if (greedy_argmax) {
+    if (greedy_argmax || !out_logits_short) {
         s.argmax_d.copy_to_host_raw(&out_short_idx, sizeof(int32_t));
     }
     if (out_logits_short) {
@@ -773,7 +806,6 @@ std::vector<int32_t> ReflexModel::generate(
     const bool has_validator = opts.validator != nullptr;
     const auto& sp = opts.sampling;
     const bool greedy = (sp.temperature <= 0.0f || sp.top_k == 1);
-    const bool fast_greedy = greedy && !has_grammar && !has_validator;
     auto effective_cb = callback ? callback : opts.on_token;
 
     std::mt19937_64 rng(sp.seed);
@@ -852,8 +884,7 @@ std::vector<int32_t> ReflexModel::generate(
     double margin_min = std::numeric_limits<double>::infinity();
     int margin_cnt = 0;
 
-    auto pick_token = [&](int32_t arg_sidx) -> int32_t {
-        if (fast_greedy) return ext_to_vocab(rs, arg_sidx);
+    auto pick_token = [&]() -> int32_t {
         const int V_ext = static_cast<int>(logits_s.size());
         if (has_grammar) {
             g_state.mask_logits(logits_s.data(), V_short, *sl_pieces, short_eos);
@@ -870,9 +901,10 @@ std::vector<int32_t> ReflexModel::generate(
         }
         float b1 = -std::numeric_limits<float>::infinity();
         float b2 = -std::numeric_limits<float>::infinity();
+        int best_idx = -1;
         for (int i = 0; i < V_ext; ++i) {
             const float v = logits_s[static_cast<std::size_t>(i)];
-            if (v > b1) { b2 = b1; b1 = v; }
+            if (v > b1) { b2 = b1; b1 = v; best_idx = i; }
             else if (v > b2) { b2 = v; }
         }
         if (std::isfinite(b1) && b2 > -1e20f) {
@@ -881,16 +913,17 @@ std::vector<int32_t> ReflexModel::generate(
             if (m < margin_min) margin_min = m;
             ++margin_cnt;
         }
+        if (greedy) return (std::isfinite(b1) && best_idx >= 0) ? ext_to_vocab(rs, best_idx) : -1;
         const int sidx = sample_token(logits_s.data(), V_ext, sp, rng);
         return ext_to_vocab(rs, sidx);
     };
 
     int32_t sidx = 0;
-    prefill(rs, prompt_ids.data() + common, static_cast<int>(prompt_ids.size()) - common, fast_greedy,
-            sidx, fast_greedy ? nullptr : &logits_s);
+    prefill(rs, prompt_ids.data() + common, static_cast<int>(prompt_ids.size()) - common, false,
+            sidx, &logits_s);
     for (int t = 0; t < opts.max_new_tokens; ++t) {
         if (cancel && cancel->load(std::memory_order_acquire)) break;
-        const int32_t tok = pick_token(sidx);
+        const int32_t tok = pick_token();
         if (tok < 0 || (stop && tok == eos_id)) break;
         std::string text;
         if (has_grammar || has_validator || effective_cb) {
@@ -904,7 +937,7 @@ std::vector<int32_t> ReflexModel::generate(
         out.push_back(tok);
         if (effective_cb && !effective_cb(tok, text)) break;
         if (t + 1 >= opts.max_new_tokens) break;
-        step(rs, tok, fast_greedy, sidx, fast_greedy ? nullptr : &logits_s);
+        step(rs, tok, false, sidx, &logits_s);
     }
     last_mean_margin_ = margin_cnt > 0 ? (margin_sum / static_cast<double>(margin_cnt)) : 0.0;
     last_min_margin_ = margin_cnt > 0 ? margin_min : 0.0;

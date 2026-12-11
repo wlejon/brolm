@@ -149,10 +149,10 @@ inline bool try_load_warm_start(
 }
 
 struct SliverCliArgs {
-    std::string teacher_dir = "/home/j/projects/brolm/weights/Qwen4-35B-A3B";
-    std::string data_dir = "/home/j/projects/brolm/weights/hierarchy/data";
-    std::string out_dir = "/home/j/projects/brolm/weights/hierarchy";
-    std::string models_csv = "l1_act:4,l1_critic:4,l1_observe:6,l2_skill:6,l3_meta:8";
+    std::string teacher_dir = "weights/Qwen4-35B-A3B";
+    std::string data_dir;
+    std::string out_dir;
+    std::string models_csv;
     std::string oov_ids_path;
     std::string init_from_dir;
     int Lcnt = 6, D = 512, I = 1536, heads = 8, V_short = 16384, ple_buckets = 16384, seq_T = 512;
@@ -189,6 +189,11 @@ inline SliverCliArgs parse_cli_args(int argc, char** argv) {
         else if (f == "--oov-ids") a.oov_ids_path = next();
         else if (f == "--init-from") a.init_from_dir = next();
         else throw std::runtime_error("unknown option " + f);
+    }
+    if (a.data_dir.empty() || a.out_dir.empty() || a.models_csv.empty()) {
+        throw std::runtime_error(
+            "usage: brolm_distill_slivers --data-dir <dir> --out-dir <dir> "
+            "--models <name[:layers][+copy],...> [--teacher <dir>]");
     }
     return a;
 }

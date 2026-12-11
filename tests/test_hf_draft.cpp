@@ -5,7 +5,7 @@
 #include "brolm/hf_draft.h"
 #include "brolm/hf_draft_train.h"
 #include "brolm/hf_reflex.h"
-#include "../tools/distill_copy_head.h"
+#include "brolm/detail/reflex_copy_head.h"
 #include "brolm/detail/generate.h"
 #include "brolm/grammar.h"
 
