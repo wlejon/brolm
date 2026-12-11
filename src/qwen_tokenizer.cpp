@@ -639,6 +639,51 @@ std::string Tokenizer::token_text(int32_t id) const {
     return decode(std::vector<int32_t>{id});
 }
 
+const std::vector<int32_t>& Tokenizer::space_peer_ids() const {
+    auto& cache = *space_peer_cache_;
+    std::call_once(cache.once, [this, &cache]() {
+        int32_t max_id = -1;
+        for (const auto& [piece, id] : vocab_) {
+            (void)piece;
+            if (id > max_id) max_id = id;
+        }
+        if (max_id < 0) return;
+        cache.peers.assign(static_cast<std::size_t>(max_id) + 1, -1);
+        const std::string sp = raw_bytes_ ? std::string(" ") : std::string("\xC4\xA0");
+        const std::size_t sp_len = sp.size();
+        std::string query;
+        for (const auto& [piece, id] : vocab_) {
+            if (id < 0 || specials_.token_for_id(id) || piece.empty()) continue;
+            if (piece.size() > sp_len && piece.compare(0, sp_len, sp) == 0) {
+                query.assign(piece.data() + sp_len, piece.size() - sp_len);
+                if (query.size() >= sp_len && query.compare(0, sp_len, sp) == 0) continue;
+                auto it = vocab_.find(query);
+                if (it != vocab_.end() && it->second >= 0 && it->second != id &&
+                    !specials_.token_for_id(it->second)) {
+                    cache.peers[static_cast<std::size_t>(id)] = it->second;
+                    if (cache.peers[static_cast<std::size_t>(it->second)] < 0) {
+                        cache.peers[static_cast<std::size_t>(it->second)] = id;
+                    }
+                }
+            } else if (piece.size() < sp_len || piece.compare(0, sp_len, sp) != 0) {
+                query.clear();
+                query.reserve(sp_len + piece.size());
+                query.append(sp);
+                query.append(piece);
+                auto it = vocab_.find(query);
+                if (it != vocab_.end() && it->second >= 0 && it->second != id &&
+                    !specials_.token_for_id(it->second)) {
+                    cache.peers[static_cast<std::size_t>(id)] = it->second;
+                    if (cache.peers[static_cast<std::size_t>(it->second)] < 0) {
+                        cache.peers[static_cast<std::size_t>(it->second)] = id;
+                    }
+                }
+            }
+        }
+    });
+    return cache.peers;
+}
+
 std::string Tokenizer::apply_chat_template(
     const std::vector<std::pair<std::string, std::string>>& messages,
     bool add_generation_prompt) const {

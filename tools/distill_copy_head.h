@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -31,6 +32,7 @@ struct CopyStepResult {
     std::vector<float> d_qc_act;     // [K_act * Dc]
     std::vector<float> d_kc_cur;     // [N_b * Dc]
     std::vector<float> d_kc_prev;    // [N_b * Dc]
+    std::vector<float> d_kc_next;    // [N_b * Dc] (empty unless kc_next provided)
     std::vector<float> d_gc_act;     // [K_act]
     std::vector<float> d_gs_act;     // [K_act]
     std::vector<float> d_w_rg;       // [Dc]
@@ -62,13 +64,21 @@ inline CopyStepResult copy_head_forward_backward(
     const std::vector<float>& w_rg = {},
     float w_align = 0.0f,
     int num_threads = 0,
-    const std::vector<uint8_t>& force_copy_only = {}) {
+    const std::vector<uint8_t>& force_copy_only = {},
+    std::span<const float> kc_next = {},
+    std::span<const int32_t> prompt_end_rows = {}) {
 
     CopyStepResult out;
     out.dZ_act.assign(static_cast<std::size_t>(K_act) * V_short, 0.0f);
     out.d_qc_act.assign(static_cast<std::size_t>(K_act) * Dc, 0.0f);
     out.d_kc_cur.assign(static_cast<std::size_t>(N_b) * Dc, 0.0f);
     out.d_kc_prev.assign(static_cast<std::size_t>(N_b) * Dc, 0.0f);
+    const bool has_kc_next =
+        (kc_next.size() == static_cast<std::size_t>(N_b) * static_cast<std::size_t>(Dc)) &&
+        !prompt_end_rows.empty();
+    if (has_kc_next) {
+        out.d_kc_next.assign(static_cast<std::size_t>(N_b) * Dc, 0.0f);
+    }
     out.d_gc_act.assign(static_cast<std::size_t>(K_act), 0.0f);
     out.d_gs_act.assign(static_cast<std::size_t>(K_act), 0.0f);
     out.d_w_rg.assign(static_cast<std::size_t>(Dc), 0.0f);
@@ -81,6 +91,26 @@ inline CopyStepResult copy_head_forward_backward(
         const int br = act_seq_base[static_cast<std::size_t>(k)];
         if (br >= 0 && br < N_b) is_start[static_cast<std::size_t>(br)] = 1;
     }
+    std::vector<uint8_t> use_next(static_cast<std::size_t>(N_b), 0);
+    if (has_kc_next) {
+        std::vector<int32_t> row_pe(static_cast<std::size_t>(N_b), 0);
+        if (prompt_end_rows.size() == static_cast<std::size_t>(N_b)) {
+            for (int j = 0; j < N_b; ++j) row_pe[static_cast<std::size_t>(j)] = prompt_end_rows[static_cast<std::size_t>(j)];
+        } else if (prompt_end_rows.size() == static_cast<std::size_t>(K_act)) {
+            for (int k = 0; k < K_act; ++k) {
+                const int br = act_seq_base[static_cast<std::size_t>(k)];
+                const int pe = std::min(N_b, prompt_end_rows[static_cast<std::size_t>(k)]);
+                for (int j = std::max(0, br); j < pe; ++j) {
+                    row_pe[static_cast<std::size_t>(j)] = pe;
+                }
+            }
+        }
+        for (int j = 0; j + 1 < N_b; ++j) {
+            if (!is_start[static_cast<std::size_t>(j + 1)] && (j + 1) < row_pe[static_cast<std::size_t>(j)]) {
+                use_next[static_cast<std::size_t>(j)] = 1;
+            }
+        }
+    }
     std::vector<float> k_copy(static_cast<std::size_t>(N_b) * Dc);
     for (int j = 0; j < N_b; ++j) {
         float* dst = k_copy.data() + static_cast<std::size_t>(j) * Dc;
@@ -90,6 +120,10 @@ inline CopyStepResult copy_head_forward_backward(
         } else {
             const float* prev = kc_prev.data() + static_cast<std::size_t>(j - 1) * Dc;
             for (int d = 0; d < Dc; ++d) dst[d] = cur[d] + prev[d];
+        }
+        if (use_next[static_cast<std::size_t>(j)]) {
+            const float* nxt = kc_next.data() + static_cast<std::size_t>(j + 1) * Dc;
+            for (int d = 0; d < Dc; ++d) dst[d] += nxt[d];
         }
     }
 
@@ -336,7 +370,7 @@ inline CopyStepResult copy_head_forward_backward(
     out.d_w_align = static_cast<float>(d_wa_s);
     for (int d = 0; d < Dc; ++d) out.d_w_rg[static_cast<std::size_t>(d)] = static_cast<float>(d_wrg_s[static_cast<std::size_t>(d)]);
 
-    // Split d_k_copy[j] back into d_kc_cur[j] and d_kc_prev[j - 1]
+    // Split d_k_copy[j] back into d_kc_cur[j], d_kc_prev[j - 1], and optional d_kc_next[j + 1]
     for (int j = 0; j < N_b; ++j) {
         const float* dkj = d_k_copy.data() + static_cast<std::size_t>(j) * Dc;
         float* dcur = out.d_kc_cur.data() + static_cast<std::size_t>(j) * Dc;
@@ -344,6 +378,10 @@ inline CopyStepResult copy_head_forward_backward(
         if (j > 0 && !is_start[static_cast<std::size_t>(j)]) {
             float* dprev = out.d_kc_prev.data() + static_cast<std::size_t>(j - 1) * Dc;
             for (int d = 0; d < Dc; ++d) dprev[d] += dkj[d];
+        }
+        if (use_next[static_cast<std::size_t>(j)]) {
+            float* dnxt = out.d_kc_next.data() + static_cast<std::size_t>(j + 1) * Dc;
+            for (int d = 0; d < Dc; ++d) dnxt[d] += dkj[d];
         }
     }
     return out;

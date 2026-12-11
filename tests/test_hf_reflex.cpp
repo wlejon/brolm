@@ -1,0 +1,355 @@
+// Unit tests for ReflexModel improvements (Milestones 3-5):
+//   1. Precomputed 248K BPE space_peer_ids() parity on Qwen::Tokenizer
+//   2. 6-slot LRU prefix cache interleaved 5-window reuse & bit-exact parity
+//   3. Optional backward-compatible copy_wk_next finite-difference gradcheck & load/prefix parity
+
+#include "brolm/hf_reflex.h"
+#include "brolm/qwen_tokenizer.h"
+#include "../tools/distill_copy_head.h"
+
+#include "brotensor/ops.h"
+#include "brotensor/runtime.h"
+#include "brotensor/safetensors.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace bt = brotensor;
+namespace st = brotensor::safetensors;
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_fails = 0;
+
+void check(bool ok, const char* what, int line) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL (line %d): %s\n", line, what);
+        ++g_fails;
+    }
+}
+#define CHECK(x) check((x), #x, __LINE__)
+
+struct Rng {
+    uint64_t s = 0x2468ace13579bdf0ULL;
+    uint64_t next() {
+        uint64_t z = (s += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+    float f(float scale = 0.08f) {
+        return (static_cast<float>(next() & 0xffffff) / static_cast<float>(0x1000000) * 2.0f - 1.0f) * scale;
+    }
+};
+
+struct TensorPack {
+    std::deque<std::vector<float>> f32s;
+    std::deque<std::vector<uint16_t>> f16s;
+    std::deque<std::vector<int32_t>> i32s;
+    std::vector<st::WriteEntry> entries;
+
+    void add_f32(const std::string& name, std::vector<int64_t> shape, std::vector<float> vals) {
+        f32s.push_back(std::move(vals));
+        entries.push_back({name, st::Dtype::F32, std::move(shape), f32s.back().data(), f32s.back().size() * 4});
+    }
+    void add_f16_rand(const std::string& name, std::vector<int64_t> shape, Rng& rng, float scale = 0.08f) {
+        int64_t n = 1;
+        for (int64_t d : shape) n *= d;
+        std::vector<uint16_t> v(static_cast<std::size_t>(n));
+        for (uint16_t& x : v) x = bt::fp32_to_fp16_bits(rng.f(scale));
+        f16s.push_back(std::move(v));
+        entries.push_back({name, st::Dtype::F16, std::move(shape), f16s.back().data(), f16s.back().size() * 2});
+    }
+    void add_f32_const(const std::string& name, std::vector<int64_t> shape, float val) {
+        int64_t n = 1;
+        for (int64_t d : shape) n *= d;
+        f32s.emplace_back(static_cast<std::size_t>(n), val);
+        entries.push_back({name, st::Dtype::F32, std::move(shape), f32s.back().data(), f32s.back().size() * 4});
+    }
+    void add_i32(const std::string& name, std::vector<int32_t> vals) {
+        i32s.push_back(std::move(vals));
+        entries.push_back({name, st::Dtype::I32, {static_cast<int64_t>(i32s.back().size())},
+                           i32s.back().data(), i32s.back().size() * 4});
+    }
+};
+
+void write_tiny_reflex(const fs::path& dir, bool with_copy, bool with_copy_next) {
+    fs::create_directories(dir);
+    brolm::hf::ReflexConfig cfg;
+    cfg.hidden = 64;
+    cfg.intermediate = 128;
+    cfg.layers = 2;
+    cfg.heads = 4;
+    cfg.head_dim = 16;
+    cfg.ple_buckets = 64;
+    cfg.shortlist_size = 64;
+    cfg.vocab_size = 256;
+    cfg.eos_token_id = 0;
+
+    {
+        std::ofstream f(dir / "config.json");
+        f << cfg.to_json();
+    }
+
+    Rng rng;
+    TensorPack pk;
+    std::vector<int32_t> sl(static_cast<std::size_t>(cfg.shortlist_size));
+    for (int i = 0; i < cfg.shortlist_size; ++i) sl[static_cast<std::size_t>(i)] = i;
+    pk.add_i32("shortlist_ids", sl);
+    pk.add_f16_rand("tok_embed.weight", {cfg.shortlist_size, cfg.hidden}, rng, 0.15f);
+    pk.add_f16_rand("ple_table.weight", {cfg.ple_buckets, cfg.hidden}, rng, 0.05f);
+
+    for (int l = 0; l < cfg.layers; ++l) {
+        const std::string pre = "layers." + std::to_string(l) + ".";
+        pk.add_f32_const(pre + "ln1.weight", {cfg.hidden}, 1.0f);
+        pk.add_f16_rand(pre + "qkv.weight", {3 * cfg.hidden, cfg.hidden}, rng, 0.09f);
+        pk.add_f16_rand(pre + "o.weight", {cfg.hidden, cfg.hidden}, rng, 0.09f);
+        pk.add_f32_const(pre + "ln2.weight", {cfg.hidden}, 1.0f);
+        pk.add_f16_rand(pre + "gate_up.weight", {2 * cfg.intermediate, cfg.hidden}, rng, 0.09f);
+        pk.add_f16_rand(pre + "down.weight", {cfg.hidden, cfg.intermediate}, rng, 0.09f);
+    }
+    pk.add_f32_const("final_norm.weight", {cfg.hidden}, 1.0f);
+    pk.add_f16_rand("lm_head_short.weight", {cfg.shortlist_size, cfg.hidden}, rng, 0.12f);
+
+    if (with_copy) {
+        constexpr int Dc = 16;
+        pk.add_f16_rand("copy_wq", {Dc, cfg.hidden}, rng, 0.15f);
+        pk.add_f16_rand("copy_wk", {Dc, cfg.hidden}, rng, 0.15f);
+        pk.add_f16_rand("copy_wk_prev", {Dc, cfg.hidden}, rng, 0.15f);
+        if (with_copy_next) {
+            pk.add_f16_rand("copy_wk_next", {Dc, cfg.hidden}, rng, 0.25f);
+        }
+        pk.add_f16_rand("copy_wg", {1, cfg.hidden}, rng, 0.15f);
+        pk.add_f16_rand("copy_ws", {1, cfg.hidden}, rng, 0.15f);
+        pk.add_f32("copy_bg", {1}, {0.25f});
+        pk.add_f32("copy_bs", {1}, {-0.1f});
+        pk.add_f32("copy_ind", {2}, {0.8f, 0.4f});
+        pk.add_f32("copy_walign", {1}, {0.3f});
+        std::vector<float> wrg(Dc);
+        for (float& x : wrg) x = rng.f(0.2f);
+        pk.add_f32("copy_wrg", {Dc}, std::move(wrg));
+        std::vector<int32_t> alt(static_cast<std::size_t>(cfg.shortlist_size), -1);
+        alt[10] = 11;
+        alt[11] = 10;
+        pk.add_i32("copy_alt_short", std::move(alt));
+    }
+
+    st::write_file((dir / "model.safetensors").string(), pk.entries);
+}
+
+void test_space_peer_ids(const fs::path& tmp) {
+    const fs::path tok_path = tmp / "tokenizer.json";
+    {
+        std::ofstream f(tok_path);
+        // "Ġ" in UTF-8 is \xC4\xA0
+        f << "{\n"
+          << "  \"model\": {\n"
+          << "    \"type\": \"BPE\",\n"
+          << "    \"vocab\": {\n"
+          << "      \"hello\": 1,\n"
+          << "      \"\xC4\xA0hello\": 2,\n"
+          << "      \"world\": 3,\n"
+          << "      \"\xC4\xA0world\": 4,\n"
+          << "      \"\xC4\xA0\": 5,\n"
+          << "      \"\xC4\xA0\xC4\xA0\": 6,\n"
+          << "      \"solo\": 7,\n"
+          << "      \"<|im_end|>\": 8\n"
+          << "    },\n"
+          << "    \"merges\": []\n"
+          << "  },\n"
+          << "  \"added_tokens\": [\n"
+          << "    {\"id\": 8, \"content\": \"<|im_end|>\", \"special\": true}\n"
+          << "  ]\n"
+          << "}\n";
+    }
+    auto tok = brolm::qwen::Tokenizer::from_tokenizer_json(tok_path.string());
+    const auto& peers = tok.space_peer_ids();
+    CHECK(peers.size() >= 9);
+    CHECK(peers[1] == 2);
+    CHECK(peers[2] == 1);
+    CHECK(peers[3] == 4);
+    CHECK(peers[4] == 3);
+    CHECK(peers[5] == -1);
+    CHECK(peers[6] == -1);
+    CHECK(peers[7] == -1);
+    CHECK(peers[8] == -1);
+
+    // Copyable & cached pointer stable
+    brolm::qwen::Tokenizer tok_copy = tok;
+    CHECK(&tok_copy.space_peer_ids() == &tok.space_peer_ids());
+}
+
+void test_lru_prefix_cache_and_copy_next(const fs::path& tmp) {
+    const fs::path dir_no_next = tmp / "reflex_no_next";
+    const fs::path dir_with_next = tmp / "reflex_with_next";
+    write_tiny_reflex(dir_no_next, true, false);
+    write_tiny_reflex(dir_with_next, true, true);
+
+    auto m_old = brolm::hf::ReflexModel::load(dir_no_next.string());
+    CHECK(m_old->has_copy_head());
+    CHECK(!m_old->has_copy_next());
+    CHECK(m_old->cache_slots() == 6);
+
+    auto m = brolm::hf::ReflexModel::load(dir_with_next.string());
+    CHECK(m->has_copy_head());
+    CHECK(m->has_copy_next());
+
+    // Build 5 distinct "window" prompts with distinct 20-token prefixes + 4-token suffixes,
+    // including OOV prompt tokens (>= 64) to exercise dynamic OOV + space_peers too.
+    std::vector<int32_t> peers(256, -1);
+    peers[70] = 71;
+    peers[71] = 70;
+    std::vector<std::vector<int32_t>> prompts(5);
+    for (int w = 0; w < 5; ++w) {
+        auto& p = prompts[static_cast<std::size_t>(w)];
+        for (int i = 0; i < 20; ++i) {
+            p.push_back(1 + ((w * 11 + i) % 60));
+        }
+        p.push_back(70);  // OOV token
+        p.push_back(1 + ((w * 3 + 5) % 60));
+        p.push_back(1 + ((w * 5 + 7) % 60));
+        p.push_back(1 + ((w * 7 + 9) % 60));
+    }
+
+    brolm::detail::GenerateOptions opts;
+    opts.max_new_tokens = 8;
+    opts.stop_on_eos = false;
+    opts.sampling.temperature = 0.0f;
+
+    // Ground truth: uncached fresh generation for each window prompt (with new suffixes too).
+    std::vector<std::vector<int32_t>> prompts_round2 = prompts;
+    for (int w = 0; w < 5; ++w) {
+        prompts_round2[static_cast<std::size_t>(w)][21] = 1 + ((w * 13 + 2) % 60);
+        prompts_round2[static_cast<std::size_t>(w)][22] = 1 + ((w * 17 + 4) % 60);
+        prompts_round2[static_cast<std::size_t>(w)][23] = 1 + ((w * 19 + 6) % 60);
+    }
+    std::vector<std::vector<int32_t>> ref_r2(5);
+    for (int w = 0; w < 5; ++w) {
+        m->reset_cache();
+        ref_r2[static_cast<std::size_t>(w)] =
+            m->generate(prompts_round2[static_cast<std::size_t>(w)], 0, opts, nullptr, nullptr, nullptr, nullptr, nullptr, &peers);
+        CHECK(m->last_prefix_hit() == 0);
+    }
+
+    // Interleaved 5-window run with 6-slot LRU cache: round 1 populates 5 slots, round 2 hits ALL 5!
+    m->reset_cache();
+    m->set_cache_slots(6);
+    for (int w = 0; w < 5; ++w) {
+        m->generate(prompts[static_cast<std::size_t>(w)], 0, opts, nullptr, nullptr, nullptr, nullptr, nullptr, &peers);
+    }
+    for (int w = 0; w < 5; ++w) {
+        auto got = m->generate(prompts_round2[static_cast<std::size_t>(w)], 0, opts, nullptr, nullptr, nullptr, nullptr, nullptr, &peers);
+        CHECK(m->last_prefix_hit() >= 20);
+        CHECK(got == ref_r2[static_cast<std::size_t>(w)]);
+    }
+
+    // Verify LRU eviction when slots == 2: cycling through 5 distinct windows causes cache misses.
+    m->set_cache_slots(2);
+    CHECK(m->cache_slots() == 2);
+    m->reset_cache();
+    for (int w = 0; w < 5; ++w) {
+        m->generate(prompts[static_cast<std::size_t>(w)], 0, opts, nullptr, nullptr, nullptr, nullptr, nullptr, &peers);
+    }
+    // Window 0 was evicted long ago when slots == 2
+    m->generate(prompts_round2[0], 0, opts, nullptr, nullptr, nullptr, nullptr, nullptr, &peers);
+    CHECK(m->last_prefix_hit() == 0);
+}
+
+void test_copy_wk_next_gradcheck() {
+    // 2 packed sequences:
+    //   seq 0: rows [0..6), prompt_end = 4, active targets at rows 3, 4 (prompt last + 1st gen)
+    //   seq 1: rows [6..12), prompt_end = 9, active targets at rows 8, 9
+    constexpr int N_b = 12, K_act = 4, V_s = 8, Dc = 4;
+    const std::vector<int32_t> sl_raw = {1, 2, 3, 4, 2, 5,  3, 1, 6, 4, 1, 7};
+    const std::vector<int32_t> alt_short = {-1, 2, 1, -1, -1, -1, -1, -1};
+    const std::vector<int32_t> act_rows = {3, 4, 8, 9};
+    const std::vector<int32_t> act_seq_base = {0, 0, 6, 6};
+    const std::vector<int32_t> act_ns = {2, 5, 1, 7};
+    const std::vector<int32_t> prompt_end_rows = {4, 4, 9, 9};
+
+    Rng rng;
+    auto rand_vec = [&](int n, float s = 0.4f) {
+        std::vector<float> v(static_cast<std::size_t>(n));
+        for (float& x : v) x = rng.f(s);
+        return v;
+    };
+    auto z_act = rand_vec(K_act * V_s, 0.5f);
+    auto qc_act = rand_vec(K_act * Dc, 0.5f);
+    auto kc_cur = rand_vec(N_b * Dc, 0.5f);
+    auto kc_prev = rand_vec(N_b * Dc, 0.5f);
+    auto kc_next = rand_vec(N_b * Dc, 0.5f);
+    auto gc_act = rand_vec(K_act, 0.4f);
+    auto gs_act = rand_vec(K_act, 0.4f);
+    auto w_rg = rand_vec(Dc, 0.3f);
+    const float b_cg = 0.1f, b_cs = -0.2f, a1 = 0.7f, a2 = 0.3f, w_align = 0.25f;
+
+    auto run = [&](const std::vector<float>& kcn, const std::vector<float>& kcc) {
+        return sliver_copy::copy_head_forward_backward(
+            N_b, K_act, V_s, Dc, sl_raw, alt_short, act_rows, act_seq_base, act_ns,
+            z_act, qc_act, kcc, kc_prev, gc_act, gs_act, b_cg, b_cs, a1, a2,
+            1.0f, w_rg, w_align, 1, {}, kcn, prompt_end_rows);
+    };
+
+    const auto base = run(kc_next, kc_cur);
+    CHECK(base.d_kc_next.size() == kc_next.size());
+
+    // Causal check: rows 0, 4, 5, 6, 9, 10, 11 must have strictly zero d_kc_next!
+    // Only rows j+1 where j+1 < prompt_end (i.e. rows 1, 2, 3 in seq 0 and 7, 8 in seq 1) can receive grad!
+    for (int r : {0, 4, 5, 6, 9, 10, 11}) {
+        for (int d = 0; d < Dc; ++d) {
+            CHECK(base.d_kc_next[static_cast<std::size_t>(r * Dc + d)] == 0.0f);
+        }
+    }
+
+    // Central finite differences on all kc_next and kc_cur entries
+    const float eps = 1e-3f;
+    double worst_rel = 0.0;
+    for (std::size_t idx = 0; idx < kc_next.size(); ++idx) {
+        auto p = kc_next; p[idx] += eps;
+        auto m = kc_next; m[idx] -= eps;
+        const double num = (run(p, kc_cur).loss_sum - run(m, kc_cur).loss_sum) / (2.0 * eps);
+        const double ana = static_cast<double>(base.d_kc_next[idx]);
+        const double denom = std::max(1e-4, std::max(std::abs(num), std::abs(ana)));
+        worst_rel = std::max(worst_rel, std::abs(num - ana) / denom);
+    }
+    for (std::size_t idx = 0; idx < kc_cur.size(); ++idx) {
+        auto p = kc_cur; p[idx] += eps;
+        auto m = kc_cur; m[idx] -= eps;
+        const double num = (run(kc_next, p).loss_sum - run(kc_next, m).loss_sum) / (2.0 * eps);
+        const double ana = static_cast<double>(base.d_kc_cur[idx]);
+        const double denom = std::max(1e-4, std::max(std::abs(num), std::abs(ana)));
+        worst_rel = std::max(worst_rel, std::abs(num - ana) / denom);
+    }
+    std::printf("copy_wk_next gradcheck worst_rel = %.6g\n", worst_rel);
+    CHECK(worst_rel < 5e-4);
+}
+
+}  // namespace
+
+int main() {
+    bt::init();
+    const fs::path tmp = fs::temp_directory_path() / "brolm_test_hf_reflex";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    test_space_peer_ids(tmp);
+    test_lru_prefix_cache_and_copy_next(tmp);
+    test_copy_wk_next_gradcheck();
+
+    fs::remove_all(tmp, ec);
+    if (g_fails == 0) {
+        std::printf("PASS: test_hf_reflex (0 failures)\n");
+        return 0;
+    }
+    std::fprintf(stderr, "FAIL: test_hf_reflex (%d failures)\n", g_fails);
+    return 1;
+}

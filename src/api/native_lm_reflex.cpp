@@ -97,7 +97,8 @@ static void decorateReflexModel(ObjectBuilder& b) {
             const std::vector<std::string>* pieces = opts.grammar ? &w->shortlistPieces() : nullptr;
             auto dec_fn = [tok = w->tok](int32_t id) { return tok->decode(std::vector<int32_t>{id}); };
             auto enc_fn = [tok = w->tok](const std::string& s) { return tok->encode(s); };
-            auto ids = w->model->generate(prompt, eos_id, opts, pieces, dec_fn, nullptr, nullptr, enc_fn);
+            const std::vector<int32_t>* peers = w->tok ? &w->tok->space_peer_ids() : nullptr;
+            auto ids = w->model->generate(prompt, eos_id, opts, pieces, dec_fn, nullptr, nullptr, enc_fn, peers);
             return makeInt32Array(ids.data(), ids.size());
         } catch (const std::exception& e) {
             return ev::throwError(std::string("LMReflexModel.generate: ") + e.what());

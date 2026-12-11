@@ -86,7 +86,8 @@ struct ReflexState {
     std::vector<int32_t> ctx_short_ids;
     std::vector<float> ctx_kc_prev;      // (copy_dim,) W_ck_prev * x_norm[len - 1]
     std::vector<float> ctx_kc_prev_all;  // (len * copy_dim,) W_ck_prev * x_norm[0..len-1]
-    std::vector<float> ctx_k_copy;       // (len * copy_dim,) K_copy[0..len-1]
+    std::vector<float> ctx_k_copy_base;  // (len * copy_dim,) K_copy without copy_wk_next lookahead
+    std::vector<float> ctx_k_copy;       // (len * copy_dim,) active K_copy[0..len-1]
     // Open-vocab dynamic prompt-OOV extension tables (indices V_short + k)
     std::vector<int32_t> dyn_vocab_ids;
     std::vector<int32_t> dyn_alt_ext;
@@ -107,6 +108,8 @@ public:
     void reset(ReflexState& s, int max_seq) const;
     void rewind(ReflexState& s, int new_len) const;
     void reset_cache() const;
+    int cache_slots() const { return cache_slot_limit_; }
+    void set_cache_slots(int n) const;
     int last_prefix_hit() const { return last_prefix_hit_; }
 
     // Prefill prompt tokens `ids[0..L)` and return shortlist logits for the last position (or argmax).
@@ -126,7 +129,8 @@ public:
         const std::function<std::string(int32_t)>& decode_fn = nullptr,
         brolm::detail::TokenCallback callback = nullptr,
         const std::atomic<bool>* cancel = nullptr,
-        const std::function<std::vector<int32_t>(const std::string&)>& encode_fn = nullptr) const;
+        const std::function<std::vector<int32_t>(const std::string&)>& encode_fn = nullptr,
+        const std::vector<int32_t>* space_peers = nullptr) const;
 
     // Isolated VulkanGraph step latency (ms/token).
     double bench_step_ms(int steps = 128) const;
@@ -135,6 +139,7 @@ public:
     double last_mean_margin() const { return last_mean_margin_; }
     double last_min_margin() const { return last_min_margin_; }
     bool has_copy_head() const { return has_copy_head_; }
+    bool has_copy_next() const { return has_copy_next_; }
     int copy_dim() const { return copy_dim_; }
 
     std::atomic<bool> busy{false};
@@ -150,7 +155,8 @@ private:
                             const std::vector<int32_t>& prompt_ids,
                             const std::vector<std::string>* sl_pieces,
                             const std::function<std::string(int32_t)>& decode_fn,
-                            const std::function<std::vector<int32_t>(const std::string&)>& encode_fn) const;
+                            const std::function<std::vector<int32_t>(const std::string&)>& encode_fn,
+                            const std::vector<int32_t>* space_peers = nullptr) const;
     int32_t mix_copy_logits(const ReflexState& s, const float* qc, float g_logit, float gs_logit,
                             const std::vector<float>& vocab_logits, std::vector<float>& out_logits) const;
 
@@ -170,9 +176,10 @@ private:
 
     bool has_copy_head_ = false;
     bool has_copy_strip_ = false;
+    bool has_copy_next_ = false;
     int copy_dim_ = 0;
     int copy_proj_rows_ = 0;
-    brotensor::Tensor copy_wk_, copy_wk_prev_, copy_wall_;
+    brotensor::Tensor copy_wk_, copy_wk_prev_, copy_wk_next_, copy_wall_;
     float copy_bg_ = 0.0f;
     float copy_bs_ = 0.0f;
     float copy_ind_a1_ = 0.0f;
@@ -181,10 +188,19 @@ private:
     std::vector<float> copy_wrg_;
     std::vector<int32_t> copy_alt_short_;
 
+    static constexpr int kDefaultCacheSlots = 6;
+    static constexpr int kMaxCacheSlots = 16;
+    struct CacheSlot {
+        ReflexState state;
+        uint64_t lru_tick = 0;
+    };
+
     mutable std::vector<float> inv_freq_;
     mutable brotensor::Tensor cos_all_, sin_all_;
     mutable int rope_cap_ = 0;
-    mutable ReflexState cached_state_;
+    mutable std::vector<CacheSlot> cache_pool_;
+    mutable int cache_slot_limit_ = kDefaultCacheSlots;
+    mutable uint64_t cache_clock_ = 0;
     mutable int last_prefix_hit_ = 0;
     mutable double last_mean_margin_ = 0.0;
     mutable double last_min_margin_ = 0.0;

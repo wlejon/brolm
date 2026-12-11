@@ -33,6 +33,8 @@
 // vocab.json + merges.txt and GGUF loads use the Qwen2 conventions above.
 
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -142,6 +144,12 @@ public:
     std::size_t vocab_count() const { return vocab_.size(); }
     std::size_t merge_count() const { return merge_ranks_.size(); }
 
+    // Lazily precomputed BPE leading-space peer table (`"Ġ" + piece` <-> `piece`,
+    // or `" " + piece` <-> `piece` for raw-byte tiktoken vocabs). Indexed by token
+    // ID (`-1` if the token has no single-token space peer). Thread-safe and built
+    // directly from `vocab_` hash lookups (no per-token BPE encoding).
+    const std::vector<int32_t>& space_peer_ids() const;
+
     // Pre-tokenization conventions in effect: whether encode() NFC-normalizes
     // its input, and the longest digit run one \p{N} pre-token may hold (1
     // for Qwen2/Qwen3, 3 for Llama-3). Set from a tokenizer.json's normalizer
@@ -205,6 +213,12 @@ private:
     // from_tiktoken: vocab_ / id_to_token_ hold RAW token bytes and pieces
     // merge by rank (bpe::tiktoken_encode_piece) instead of through merges.
     bool raw_bytes_ = false;
+
+    struct SpacePeerCache {
+        std::once_flag once;
+        std::vector<int32_t> peers;
+    };
+    mutable std::shared_ptr<SpacePeerCache> space_peer_cache_ = std::make_shared<SpacePeerCache>();
 
     void encode_span_(std::string_view span, std::vector<int32_t>& out) const;
 };

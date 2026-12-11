@@ -44,7 +44,8 @@ void ReflexModel::prepare_prompt_oov(
     const std::vector<int32_t>& prompt_ids,
     const std::vector<std::string>* sl_pieces,
     const std::function<std::string(int32_t)>& decode_fn,
-    const std::function<std::vector<int32_t>(const std::string&)>& encode_fn) const {
+    const std::function<std::vector<int32_t>(const std::string&)>& encode_fn,
+    const std::vector<int32_t>* space_peers) const {
     const int V_short = cfg_.shortlist_size;
     s.dyn_vocab_ids.clear();
     s.dyn_alt_ext.clear();
@@ -70,7 +71,18 @@ void ReflexModel::prepare_prompt_oov(
 
     for (int32_t tid : prompt_ids) {
         const int32_t ea = intern_ext(tid);
-        if (ea < 0 || alt_of_ext(s, ea) >= 0 || !encode_fn || (!decode_fn && !sl_pieces)) continue;
+        if (ea < 0 || alt_of_ext(s, ea) >= 0) continue;
+        if (space_peers) {
+            if (tid >= 0 && static_cast<std::size_t>(tid) < space_peers->size()) {
+                const int32_t pid = (*space_peers)[static_cast<std::size_t>(tid)];
+                if (pid >= 0 && pid < cfg_.vocab_size && pid != tid) {
+                    const int32_t eb = intern_ext(pid);
+                    if (eb >= 0 && eb != ea) link_peer(ea, eb);
+                }
+            }
+            continue;
+        }
+        if (!encode_fn || (!decode_fn && !sl_pieces)) continue;
         const std::string pc = (ea < V_short && sl_pieces) ? (*sl_pieces)[static_cast<std::size_t>(ea)]
                              : (ea >= V_short)             ? s.dyn_pieces[static_cast<std::size_t>(ea - V_short)]
                                                            : decode_fn(tid);
