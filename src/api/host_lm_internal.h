@@ -455,7 +455,23 @@ inline brolm::qwen::GenerateOptions parseGenerateOptions(Value v) {
     // never advanced.
     o.grammar = hostGrammarOf(ev::getProperty(opts.get(), "grammar"));
     o.validator = unwrapVerifiedValidator(ev::getProperty(opts.get(), "validator"));
-    propString(opts.get(), "validatorContext", o.validator_context);
+    if (!propString(opts.get(), "validatorContext", o.validator_context)) {
+        ev::Persistent vc(ev::getProperty(opts.get(), "validatorContext"));
+        if (ev::isObject(vc.get())) {
+            auto g = ev::globalValue("JSON");
+            if (g.found && ev::isObject(g.value)) {
+                ev::Persistent jsonObj(g.value);
+                ev::Persistent stringifyFn(ev::getProperty(jsonObj.get(), "stringify"));
+                if (ev::isFunction(stringifyFn.get())) {
+                    const Value arg = vc.get();
+                    auto sr = ev::call(stringifyFn.get(), jsonObj.get(), std::span<const Value>(&arg, 1));
+                    if (!sr.thrown && ev::isString(sr.value)) {
+                        o.validator_context = ev::toUtf8(sr.value);
+                    }
+                }
+            }
+        }
+    }
     propFloat(opts.get(), "draftMargin", "draft_margin", o.spec_accept_margin);
     propFloat(opts.get(), "draftStopMargin", "draft_stop_margin", o.draft_stop_margin);
 
@@ -808,6 +824,7 @@ void registerLMModelClasses();
 void registerLMReflexClass();
 Value js_loadReflex(Value, std::span<const Value> a);
 Value js_loadReflexTrainer(Value, std::span<const Value> a);
+Value js_initReflexCheckpoint(Value, std::span<const Value> a);
 void registerLMVLClasses();
 void registerLMClipClasses();
 void registerLMLayaClasses();

@@ -115,28 +115,110 @@ void extract_partial_fields(const std::string& text, brolm::FieldMap& out, bool 
     }
 }
 
+bool integer_prefix_in_range(const std::string& s, int64_t lo, int64_t hi) {
+    if (s.empty() || lo > hi) return false;
+    if (s == "-") return lo < 0;
+    size_t i = 0;
+    const bool neg = (s[0] == '-');
+    if (neg) {
+        i = 1;
+        if (i >= s.size()) return lo < 0;
+    }
+    // Disallow leading zeros like "00", "01", "-0" in JSON numbers.
+    if (neg && s[1] == '0') return false;
+    if (!neg && s.size() > 1 && s[0] == '0') return false;
+    uint64_t abs_p = 0;
+    for (; i < s.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(s[i]))) return false;
+        const uint64_t d = static_cast<uint64_t>(s[i] - '0');
+        if (abs_p > 900000000000000000ULL) return false;
+        abs_p = abs_p * 10ULL + d;
+    }
+    if (!neg && abs_p == 0) {
+        return lo <= 0 && hi >= 0;
+    }
+    // Test 10^k extensions for k = 0..16 without signed 64-bit overflow.
+    uint64_t mult = 1;
+    for (int k = 0; k <= 16; ++k) {
+        if (abs_p <= static_cast<uint64_t>(INT64_MAX) / mult) {
+            const uint64_t base = abs_p * mult;
+            const uint64_t span = mult - 1ULL;
+            if (!neg) {
+                const int64_t rlo = static_cast<int64_t>(base);
+                const int64_t rhi = (base <= static_cast<uint64_t>(INT64_MAX) - span)
+                    ? static_cast<int64_t>(base + span) : INT64_MAX;
+                if (rlo <= hi && rhi >= lo) return true;
+                if (rlo > hi) break;
+            } else {
+                const int64_t rhi = -static_cast<int64_t>(base);
+                const int64_t rlo = (base <= static_cast<uint64_t>(INT64_MAX) - span)
+                    ? -static_cast<int64_t>(base + span) : INT64_MIN;
+                if (rlo <= hi && rhi >= lo) return true;
+                if (rhi < lo) break;
+            }
+        } else {
+            break;
+        }
+        if (mult > 100000000000000000ULL) break;
+        mult *= 10ULL;
+    }
+    return false;
+}
+
+bool integer_value_valid(const std::string& s, int64_t lo, int64_t hi,
+                         uint64_t align, uint64_t nz_mask, uint64_t z_mask) {
+    if (s.empty() || s == "-") return false;
+    if (s[0] == '-' && (s.size() < 2 || s[1] == '0')) return false;
+    if (s[0] == '0' && s.size() > 1) return false;
+    for (size_t i = (s[0] == '-' ? 1 : 0); i < s.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(s[i]))) return false;
+    }
+    char* endp = nullptr;
+    errno = 0;
+    const long long v = std::strtoll(s.c_str(), &endp, 10);
+    if (errno != 0 || !endp || *endp != '\0') return false;
+    const int64_t val = static_cast<int64_t>(v);
+    if (val < lo || val > hi) return false;
+    if (align > 1 && (val % static_cast<int64_t>(align)) != 0) return false;
+    if (nz_mask != 0 && (static_cast<uint64_t>(val) & nz_mask) == 0) return false;
+    if (z_mask != 0 && (static_cast<uint64_t>(val) & z_mask) != 0) return false;
+    return true;
+}
+
 bool can_accept_field_piece(const std::string& buf,
                             const std::vector<std::string>& allowed,
+                            bool has_range,
+                            int64_t dom_min,
+                            int64_t dom_max,
+                            uint64_t dom_align,
+                            uint64_t dom_nz_mask,
+                            uint64_t dom_z_mask,
+                            bool allow_leading_ws,
                             const std::string& piece) {
-    if (piece.empty() || allowed.empty()) return false;
+    if (piece.empty() || (!has_range && allowed.empty())) return false;
     std::size_t idx = 0;
     std::string next = buf;
     if (next.empty()) {
         while (idx < piece.size() && is_ws(piece[idx])) ++idx;
-        if (idx == piece.size()) return true;  // pure leading whitespace before value starts
+        if (idx == piece.size()) return allow_leading_ws && piece.size() == 1 && piece[0] == ' ';
     }
     while (idx < piece.size() && is_val_char(piece[idx])) {
         next.push_back(piece[idx++]);
     }
     if (idx == piece.size()) {
-        // Still inside or at end of value: must be a prefix of at least one allowed value.
+        if (has_range) {
+            return integer_prefix_in_range(next, dom_min, dom_max);
+        }
         for (const auto& av : allowed) {
             if (av.size() >= next.size() && av.compare(0, next.size(), next) == 0) return true;
         }
         return false;
     }
-    // Trailing character(s) after value: must start with a JSON delimiter and `next` must match an allowed value exactly!
+    // Trailing character(s) after value: must start with a JSON delimiter and `next` must be a valid complete value.
     if (!is_delim(piece[idx]) || next.empty()) return false;
+    if (has_range) {
+        return integer_value_valid(next, dom_min, dom_max, dom_align, dom_nz_mask, dom_z_mask);
+    }
     for (const auto& av : allowed) {
         if (av == next) return true;
     }
@@ -366,13 +448,22 @@ void ValidatorStreamMasker::maybe_enter_field() {
     partial.erase(key);
 
     const brolm::FieldDomainResult dom = validator_->valid_domain_for_field(partial, key, 32);
-    if (!dom.feasible || dom.sample_values.empty()) return;
+    if (!dom.feasible) return;
 
     allowed_values_.clear();
-    allowed_values_.reserve(dom.sample_values.size());
-    for (int64_t v : dom.sample_values) {
-        if (fc->type == brolm::FieldType::Bool) allowed_values_.push_back(v != 0 ? "true" : "false");
-        else allowed_values_.push_back(std::to_string(v));
+    is_bool_field_ = (fc->type == brolm::FieldType::Bool);
+    has_dom_range_ = !is_bool_field_;
+    dom_min_ = dom.min_val;
+    dom_max_ = dom.max_val;
+    dom_align_ = fc->alignment;
+    dom_nonzero_mask_ = fc->nonzero_mask;
+    dom_zero_mask_ = fc->zero_mask;
+
+    if (is_bool_field_) {
+        for (int64_t v : dom.sample_values) {
+            allowed_values_.push_back(v != 0 ? "true" : "false");
+        }
+        if (allowed_values_.empty()) return;
     }
     in_field_ = true;
     active_field_ = key;
@@ -382,14 +473,17 @@ void ValidatorStreamMasker::maybe_enter_field() {
 void ValidatorStreamMasker::mask_logits(float* logits, int V_short,
                                         const std::vector<std::string>& sl_pieces,
                                         const std::vector<std::string>& dyn_pieces) const {
-    if (!in_field_ || allowed_values_.empty()) return;
+    if (!in_field_ || (!has_dom_range_ && allowed_values_.empty())) return;
     const int V_ext = V_short + static_cast<int>(dyn_pieces.size());
     int kept = 0;
     std::vector<uint8_t> allow(static_cast<std::size_t>(V_ext), 0);
+    const bool allow_ws = !generated_.empty() && generated_.back() == ':';
     for (int v = 0; v < V_short; ++v) {
         if (logits[v] <= -1e20f) continue;
         if (v < static_cast<int>(sl_pieces.size()) &&
-            can_accept_field_piece(field_buf_, allowed_values_, sl_pieces[static_cast<std::size_t>(v)])) {
+            can_accept_field_piece(field_buf_, allowed_values_, has_dom_range_,
+                                   dom_min_, dom_max_, dom_align_, dom_nonzero_mask_, dom_zero_mask_,
+                                   allow_ws, sl_pieces[static_cast<std::size_t>(v)])) {
             allow[static_cast<std::size_t>(v)] = 1;
             ++kept;
         }
@@ -397,7 +491,9 @@ void ValidatorStreamMasker::mask_logits(float* logits, int V_short,
     for (std::size_t k = 0; k < dyn_pieces.size(); ++k) {
         const int idx = V_short + static_cast<int>(k);
         if (logits[idx] <= -1e20f) continue;
-        if (can_accept_field_piece(field_buf_, allowed_values_, dyn_pieces[k])) {
+        if (can_accept_field_piece(field_buf_, allowed_values_, has_dom_range_,
+                                   dom_min_, dom_max_, dom_align_, dom_nonzero_mask_, dom_zero_mask_,
+                                   allow_ws, dyn_pieces[k])) {
             allow[static_cast<std::size_t>(idx)] = 1;
             ++kept;
         }
@@ -423,6 +519,8 @@ void ValidatorStreamMasker::accept(const std::string& text) {
         }
         if (idx < text.size() && is_delim(text[idx])) {
             in_field_ = false;
+            has_dom_range_ = false;
+            is_bool_field_ = false;
             active_field_.clear();
             field_buf_.clear();
             allowed_values_.clear();

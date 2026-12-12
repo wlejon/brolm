@@ -142,6 +142,15 @@ public:
     void set_predicate(PredicateCallback pred, std::string label = "predicate");
     bool has_predicate() const noexcept { return static_cast<bool>(predicate_); }
 
+    // Batch-filter candidate action/parameter objects against a fixed context state.
+    // Uses fast O(1) concrete validation when all fields are determined, and a single
+    // shared incremental BVIncrementalSolver across all candidates when existential
+    // witness fields remain.
+    bool filter_candidates(const FieldMap& context_state,
+                           const std::vector<FieldMap>& candidates,
+                           std::vector<uint8_t>& out_valid_mask,
+                           uint32_t max_sat_conflicts = 5000) const;
+
     const std::vector<FieldConstraint>& fields() const noexcept { return fields_; }
     const std::vector<SymbolicConstraint>& constraints() const noexcept { return constraints_; }
 
@@ -310,5 +319,17 @@ SynthesizeResult synthesize_verified_function(const SynthesizeSpec& spec);
 // Solve a neuro-symbolic constraint satisfaction / optimization problem using
 // VerifiedValidator + brass::verify::BVContext.
 ProverResult solve_with_prover(const ProverProblemSpec& problem);
+
+// Optional host-installed multi-statement JS symbolic lowering hook (e.g. backed by
+// bronze::check::prepareSolverContext) called by add_constraints_from_js_source for
+// full JS functions with local variables, if/else branches, loops, or multi-object params.
+using SymbolicJsLoweringFn = std::function<bool(
+    std::string_view js_source,
+    VerifiedValidator& validator,
+    bool* out_positional_args,
+    std::string* out_error)>;
+
+void set_symbolic_js_lowering(SymbolicJsLoweringFn fn);
+SymbolicJsLoweringFn get_symbolic_js_lowering();
 
 }  // namespace brolm

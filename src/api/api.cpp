@@ -126,6 +126,7 @@ void installLM() {
     lmObj.def("loadHf", 1, js_loadHf);
     lmObj.def("loadReflex", 1, js_loadReflex);
     lmObj.def("loadReflexTrainer", 1, js_loadReflexTrainer);
+    lmObj.def("initReflexCheckpoint", 1, js_initReflexCheckpoint);
     lmObj.def("loadModel", 1, js_loadQwen);
     lmObj.def("loadQwen35", 1, js_loadQwen35);
     lmObj.def("loadQwen3VL", 1, js_loadQwen3VL);

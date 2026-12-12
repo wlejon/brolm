@@ -654,6 +654,101 @@ void decorateVerifiedValidator(ObjectBuilder& b) {
         w->activeTemplateObj.set(ev::undefined());
         return makeGrammarValue(std::move(g));
     });
+
+    b.def("filterCandidates", 2, [](Value self, std::span<const Value> a) -> Value {
+        auto* w = hostValidatorPtr(self);
+        if (!w) return ev::throwTypeError("filterCandidates: not a VerifiedValidator");
+        if (a.size() < 2 || !ev::isObject(a[1])) {
+            return ev::throwTypeError("filterCandidates(contextState, candidates, opts?): candidates array required");
+        }
+
+        auto extractFlat = [&](Value v, brolm::FieldMap& dst, const char* fallbackPrefix) {
+            if (ev::isString(v)) {
+                try {
+                    auto doc = brotensor::json::parse(ev::toUtf8(v));
+                    if (doc.is_object()) {
+                        for (const auto& [k, jv] : doc.as_object()) {
+                            int64_t iv = 0;
+                            if (jv.is_number()) iv = static_cast<int64_t>(std::llround(jv.as_number()));
+                            else if (jv.is_bool()) iv = jv.as_bool() ? 1 : 0;
+                            else continue;
+                            if (w->validator.has_field(k)) dst[k] = iv;
+                            if (fallbackPrefix) {
+                                std::string pk = std::string(fallbackPrefix) + "_" + k;
+                                if (w->validator.has_field(pk)) dst[pk] = iv;
+                            }
+                            if (!w->validator.has_field(k)) dst[k] = iv;
+                        }
+                    }
+                } catch (...) {}
+                return;
+            }
+            if (!ev::isObject(v)) return;
+            ev::Persistent obj(v);
+            for (const auto& k : getObjectKeys(obj.get())) {
+                ev::Persistent prop(ev::getProperty(obj.get(), k));
+                if (ev::isNumber(prop.get())) {
+                    const int64_t iv = static_cast<int64_t>(std::llround(ev::toDouble(prop.get())));
+                    dst[k] = iv;
+                    if (fallbackPrefix) {
+                        std::string pk = std::string(fallbackPrefix) + "_" + k;
+                        if (w->validator.has_field(pk)) dst[pk] = iv;
+                    }
+                } else if (ev::isBool(prop.get())) {
+                    const int64_t iv = ev::toBool(prop.get()) ? 1 : 0;
+                    dst[k] = iv;
+                    if (fallbackPrefix) {
+                        std::string pk = std::string(fallbackPrefix) + "_" + k;
+                        if (w->validator.has_field(pk)) dst[pk] = iv;
+                    }
+                } else if (ev::isObject(prop.get())) {
+                    // Flatten one level of nested objects (e.g. { state: { x: 1 }, act: { dx: 2 } })
+                    for (const auto& sk : getObjectKeys(prop.get())) {
+                        ev::Persistent sv(ev::getProperty(prop.get(), sk));
+                        int64_t iv = 0;
+                        if (ev::isNumber(sv.get())) iv = static_cast<int64_t>(std::llround(ev::toDouble(sv.get())));
+                        else if (ev::isBool(sv.get())) iv = ev::toBool(sv.get()) ? 1 : 0;
+                        else continue;
+                        std::string pk = k + "_" + sk;
+                        if (w->validator.has_field(pk)) dst[pk] = iv;
+                        else dst[sk] = iv;
+                    }
+                }
+            }
+        };
+
+        brolm::FieldMap ctxMap;
+        if (!ev::isUndefined(a[0]) && !ev::isNull(a[0])) {
+            extractFlat(a[0], ctxMap, "state");
+        }
+
+        ev::Persistent candArr(a[1]);
+        double lenD = 0.0;
+        if (!propNumber(candArr.get(), "length", lenD) || lenD < 0.0) {
+            return ev::throwTypeError("filterCandidates: candidates must be an array");
+        }
+        const uint32_t N = static_cast<uint32_t>(lenD);
+        std::vector<brolm::FieldMap> cands(N);
+        for (uint32_t i = 0; i < N; ++i) {
+            extractFlat(ev::getElement(candArr.get(), i), cands[i], "act");
+        }
+
+        uint32_t maxConflicts = 5000;
+        if (a.size() >= 3 && ev::isObject(a[2])) {
+            double mc = 0;
+            if (propNumber(a[2], "maxConflicts", mc) && mc >= 1.0) {
+                maxConflicts = static_cast<uint32_t>(mc);
+            }
+        }
+
+        std::vector<uint8_t> mask;
+        w->validator.filter_candidates(ctxMap, cands, mask, maxConflicts);
+        Value outArr = ev::createTypedArray(ev::elements::Uint8, static_cast<uint32_t>(mask.size()));
+        if (!mask.empty()) {
+            ev::fillTypedArray(outArr, std::span<const uint8_t>(mask.data(), mask.size()));
+        }
+        return outArr;
+    });
 }
 
 }  // namespace

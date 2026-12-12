@@ -8,8 +8,14 @@
 #include "brolm/hf_reflex_train.h"
 #include "brolm/qwen_tokenizer.h"
 
+#include <brotensor/api.h>
+#include <brotensor/kernel_interop.h>
+
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -141,17 +147,29 @@ static void decorateReflexModel(ObjectBuilder& b) {
         auto* w = hostReflexOf(self);
         if (!w || !w->model) return ev::throwTypeError("LMReflexModel.scoreCandidates: not an LMReflexModel");
         if (a.size() < 2 || !ev::isObject(a[1]))
-            return ev::throwTypeError("LMReflexModel.scoreCandidates(sharedPrefixIds, suffixIdsList, opts?)");
-        std::vector<int32_t> prefix = readInt32Array(a[0]);
+            return ev::throwTypeError("LMReflexModel.scoreCandidates(sharedPrefix, candidates, opts?)");
+        std::vector<int32_t> prefix;
+        if (ev::isString(a[0])) {
+            if (!w->tok) return ev::throwError("LMReflexModel.scoreCandidates: string prompt requires tokenizer");
+            prefix = w->tok->encode(ev::toUtf8(a[0]));
+        } else {
+            prefix = readInt32Array(a[0]);
+        }
         ev::Persistent sufArr(a[1]);
         double n_d = 0;
         if (!propNumber(sufArr.get(), "length", n_d) || n_d <= 0)
-            return ev::throwTypeError("LMReflexModel.scoreCandidates: non-empty suffixIdsList required");
+            return ev::throwTypeError("LMReflexModel.scoreCandidates: non-empty candidates array required");
         const uint32_t N = static_cast<uint32_t>(n_d);
         std::vector<std::vector<int32_t>> suffixes;
         suffixes.reserve(N);
         for (uint32_t i = 0; i < N; ++i) {
-            suffixes.push_back(readInt32Array(ev::getElement(sufArr.get(), i)));
+            Value elem = ev::getElement(sufArr.get(), i);
+            if (ev::isString(elem)) {
+                if (!w->tok) return ev::throwError("LMReflexModel.scoreCandidates: string candidate requires tokenizer");
+                suffixes.push_back(w->tok->encode(ev::toUtf8(elem)));
+            } else {
+                suffixes.push_back(readInt32Array(elem));
+            }
         }
 
         auto resolveTok = [&](Value v, const char* fallback_str) -> int32_t {
@@ -163,21 +181,101 @@ static void decorateReflexModel(ObjectBuilder& b) {
         };
         int32_t posTok = resolveTok(ev::undefined(), " yes");
         int32_t negTok = resolveTok(ev::undefined(), " no");
+        std::vector<uint8_t> validMask;
+        std::vector<float> rolloutScores;
+        float rolloutWeight = 1.0f;
+        bool hasMask = false;
+        bool hasRollout = false;
+
         if (a.size() >= 3 && ev::isObject(a[2])) {
             ev::Persistent opts(a[2]);
             ev::Persistent pv(ev::getProperty(opts.get(), "posToken"));
             if (!ev::isUndefined(pv.get()) && !ev::isNull(pv.get())) posTok = resolveTok(pv.get(), " yes");
             ev::Persistent nv(ev::getProperty(opts.get(), "negToken"));
             if (!ev::isUndefined(nv.get()) && !ev::isNull(nv.get())) negTok = resolveTok(nv.get(), " no");
+
+            double rw = 1.0;
+            if (propNumber(opts.get(), "rolloutWeight", rw)) rolloutWeight = static_cast<float>(rw);
+
+            ev::Persistent mv(ev::getProperty(opts.get(), "validMask"));
+            if (ev::isObject(mv.get())) {
+                hasMask = true;
+                validMask.assign(N, 0);
+                auto ti = ev::typedArrayInfo(mv.get());
+                if (ti.data && ti.elementKind == ev::elements::Uint8) {
+                    const uint32_t cnt = std::min<uint32_t>(N, ti.elementCount);
+                    const uint8_t* p = reinterpret_cast<const uint8_t*>(ti.data);
+                    for (uint32_t i = 0; i < cnt; ++i) validMask[i] = p[i] ? 1u : 0u;
+                } else if (ti.data && ti.elementKind == ev::elements::Int32) {
+                    const uint32_t cnt = std::min<uint32_t>(N, ti.elementCount);
+                    const int32_t* p = reinterpret_cast<const int32_t*>(ti.data);
+                    for (uint32_t i = 0; i < cnt; ++i) validMask[i] = p[i] ? 1u : 0u;
+                } else {
+                    for (uint32_t i = 0; i < N; ++i) {
+                        validMask[i] = ev::toBool(ev::getElement(mv.get(), i)) ? 1u : 0u;
+                    }
+                }
+            }
+
+            ev::Persistent rv(ev::getProperty(opts.get(), "rolloutScores"));
+            if (ev::isObject(rv.get())) {
+                if (auto* rt = brotensor::api::getTensorFromHandle(rv.get())) {
+                    if (rt->dtype != brotensor::Dtype::FP32 || static_cast<uint32_t>(rt->size()) < N) {
+                        return ev::throwRangeError("LMReflexModel.scoreCandidates: rolloutScores GpuTensor must be FP32 with >= N elements");
+                    }
+                    hasRollout = true;
+                    rolloutScores.resize(N);
+                    std::string cerr;
+                    if (!brotensor::interop::copy_bytes_from_tensor(*rt, rolloutScores.data(), N * sizeof(float), &cerr)) {
+                        return ev::throwError("LMReflexModel.scoreCandidates: rolloutScores read failed: " + cerr);
+                    }
+                } else {
+                    hasRollout = true;
+                    rolloutScores.assign(N, 0.0f);
+                    auto ti = ev::typedArrayInfo(rv.get());
+                    if (ti.data && ti.elementKind == ev::elements::Float32) {
+                        const uint32_t cnt = std::min<uint32_t>(N, ti.elementCount);
+                        std::memcpy(rolloutScores.data(), ti.data, cnt * sizeof(float));
+                    } else {
+                        for (uint32_t i = 0; i < N; ++i) {
+                            rolloutScores[i] = static_cast<float>(ev::toDouble(ev::getElement(rv.get(), i)));
+                        }
+                    }
+                }
+            }
         }
         try {
             brotensor::DeviceScope scope(w->device);
             const std::vector<int32_t>* peers = w->tok ? &w->tok->space_peer_ids() : nullptr;
             auto r = w->model->score_candidates(prefix, suffixes, posTok, negTok, peers);
             ObjectBuilder out;
-            out.set("bestIndex", ev::fromDouble(r.best_index));
-            out.set("scores", makeFloat32Array(r.scores.data(), r.scores.size()));
-            out.set("margins", makeFloat32Array(r.margins.data(), r.margins.size()));
+            if (!hasMask && !hasRollout) {
+                out.set("bestIndex", ev::fromDouble(r.best_index));
+                out.set("validCount", ev::fromDouble(static_cast<double>(N)));
+                out.set("scores", makeFloat32Array(r.scores.data(), r.scores.size()));
+                out.set("policyScores", makeFloat32Array(r.scores.data(), r.scores.size()));
+                out.set("margins", makeFloat32Array(r.margins.data(), r.margins.size()));
+                return out.build();
+            }
+
+            std::vector<float> fusedMargins(N, -std::numeric_limits<float>::infinity());
+            std::vector<float> fusedScores(N, -std::numeric_limits<float>::infinity());
+            int bestIdx = -1;
+            int validCount = 0;
+            for (uint32_t i = 0; i < N; ++i) {
+                if (hasMask && !validMask[i]) continue;
+                ++validCount;
+                const float m = r.margins[i] + (hasRollout ? rolloutWeight * rolloutScores[i] : 0.0f);
+                fusedMargins[i] = m;
+                fusedScores[i] = hasRollout ? m : r.scores[i];
+                if (bestIdx < 0 || m > fusedMargins[static_cast<size_t>(bestIdx)]) bestIdx = static_cast<int>(i);
+            }
+            out.set("bestIndex", ev::fromDouble(bestIdx));
+            out.set("validCount", ev::fromDouble(validCount));
+            out.set("scores", makeFloat32Array(fusedScores.data(), fusedScores.size()));
+            out.set("policyScores", makeFloat32Array(r.scores.data(), r.scores.size()));
+            out.set("policyMargins", makeFloat32Array(r.margins.data(), r.margins.size()));
+            out.set("margins", makeFloat32Array(fusedMargins.data(), fusedMargins.size()));
             return out.build();
         } catch (const std::exception& e) {
             return ev::throwError(std::string("LMReflexModel.scoreCandidates: ") + e.what());
@@ -312,6 +410,19 @@ static void decorateReflexTrainer(ObjectBuilder& b) {
             return ev::throwError(std::string("LMReflexTrainer.loadModel: ") + e.what());
         }
     });
+
+    b.def("syncToModel", 1, [](Value self, std::span<const Value> a) -> Value {
+        auto* w = hostReflexTrainerOf(self);
+        if (!w || !w->trainer) return ev::throwTypeError("LMReflexTrainer.syncToModel: not an LMReflexTrainer");
+        if (a.empty()) return ev::throwTypeError("LMReflexTrainer.syncToModel(model): LMReflexModel required");
+        auto* dst = hostReflexOf(a[0]);
+        if (!dst || !dst->model) return ev::throwTypeError("LMReflexTrainer.syncToModel: arg 0 must be an LMReflexModel");
+        std::string err;
+        if (!w->trainer->sync_to_model(*dst->model, &err)) {
+            return ev::throwError("LMReflexTrainer.syncToModel: " + err);
+        }
+        return ev::fromBool(true);
+    });
 }
 
 void registerLMReflexClass() {
@@ -409,6 +520,44 @@ Value js_loadReflexTrainer(Value, std::span<const Value> a) {
     } catch (const std::exception& e) {
         return ev::throwError(std::string("loadReflexTrainer: ") + e.what());
     }
+}
+
+Value js_initReflexCheckpoint(Value, std::span<const Value> a) {
+    if (a.empty() || !ev::isString(a[0])) {
+        return ev::throwTypeError("initReflexCheckpoint(dir, opts?): dir string required");
+    }
+    const std::string dir = resolvePath(ev::toUtf8(a[0]));
+    if (PathRefusal r = checkWriteAccess({dir})) return throwRefusal(r);
+
+    brolm::hf::ReflexInitOptions opts;
+    opts.config.hidden = 64;
+    opts.config.intermediate = 128;
+    opts.config.layers = 2;
+    opts.config.heads = 4;
+    opts.config.head_dim = 16;
+    opts.config.ple_buckets = 128;
+    opts.config.shortlist_size = 269;
+    opts.config.vocab_size = 269;
+
+    if (a.size() >= 2 && ev::isObject(a[1])) {
+        double d = 0;
+        bool b = false;
+        if (propNumber(a[1], "hidden", d) && d >= 16) opts.config.hidden = static_cast<int>(d);
+        if (propNumber(a[1], "intermediate", d) && d >= 16) opts.config.intermediate = static_cast<int>(d);
+        if (propNumber(a[1], "layers", d) && d >= 1) opts.config.layers = static_cast<int>(d);
+        if (propNumber(a[1], "heads", d) && d >= 1) opts.config.heads = static_cast<int>(d);
+        if (propNumber(a[1], "pleBuckets", d) && d >= 2) opts.config.ple_buckets = static_cast<int>(d);
+        if (propNumber(a[1], "seed", d)) opts.seed = static_cast<uint64_t>(std::llround(d));
+        if (propBool(a[1], "withCopyHead", b)) opts.with_copy_head = b;
+        if (propBool(a[1], "withCopyNext", b)) opts.with_copy_next = b;
+        if (propNumber(a[1], "copyDim", d) && d >= 8) opts.copy_dim = static_cast<int>(d);
+    }
+
+    std::string err;
+    if (!brolm::hf::init_reflex_checkpoint(dir, opts, &err)) {
+        return ev::throwError("initReflexCheckpoint: " + err);
+    }
+    return ev::fromUtf8(dir);
 }
 
 }  // namespace brolm::api

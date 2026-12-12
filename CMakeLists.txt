@@ -114,6 +114,7 @@ target_sources(brolm PRIVATE
     src/grammar.cpp
     src/verified_validator.cpp
     src/verified_validator_parser.cpp
+    src/verified_action_filter.cpp
     src/verified_synthesizer.cpp
     src/grammar/dfa_compiler.cpp
     src/grammar/vocab_indexer.cpp
@@ -160,6 +161,7 @@ target_sources(brolm PRIVATE
     src/hf_reflex_copy.cpp
     src/hf_reflex_batch.cpp
     src/hf_reflex_train.cpp
+    src/hf_reflex_sync.cpp
     src/hf_forward.cpp
     src/hf_hybrid_build.cpp
     src/hf_hybrid_forward.cpp

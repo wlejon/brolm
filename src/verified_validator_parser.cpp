@@ -668,6 +668,16 @@ bool VerifiedValidator::add_constraints_from_js_source(std::string_view js_sourc
     std::string s = trim_ws(js_source);
     if (s.empty() || s.find("[native code]") != std::string::npos) return false;
 
+    const size_t initial_constraint_count = constraints_.size();
+    const size_t initial_field_count = fields_.size();
+    const bool has_complex_js =
+        (s.find("else") != std::string::npos) ||
+        (s.find("for(") != std::string::npos) ||
+        (s.find("for ") != std::string::npos) ||
+        (s.find("while(") != std::string::npos) ||
+        (s.find("while ") != std::string::npos) ||
+        (s.find("switch") != std::string::npos);
+
     std::vector<std::string> params;
     std::string body;
 
@@ -701,6 +711,26 @@ bool VerifiedValidator::add_constraints_from_js_source(std::string_view js_sourc
         }
     } else {
         body = s;
+    }
+
+    bool has_multi_obj_params = false;
+    if (params.size() > 1) {
+        for (const auto& p : params) {
+            if (body.find(p + ".") != std::string::npos) {
+                has_multi_obj_params = true;
+                break;
+            }
+        }
+    }
+    if (has_complex_js || has_multi_obj_params) {
+        if (auto hook = get_symbolic_js_lowering()) {
+            std::string hook_err;
+            if (hook(js_source, *this, out_positional_args, &hook_err)) {
+                return true;
+            }
+            constraints_.resize(initial_constraint_count);
+            fields_.resize(initial_field_count);
+        }
     }
 
     bool positional = false;
@@ -852,7 +882,16 @@ bool VerifiedValidator::add_constraints_from_js_source(std::string_view js_sourc
             all_ok = false;
         }
     }
-    return added > 0 && all_ok;
+    if (added > 0 && all_ok) return true;
+    if (auto hook = get_symbolic_js_lowering()) {
+        constraints_.resize(initial_constraint_count);
+        fields_.resize(initial_field_count);
+        std::string hook_err;
+        if (hook(js_source, *this, out_positional_args, &hook_err)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace brolm

@@ -121,9 +121,31 @@ private:
     std::string active_field_;
     std::string field_buf_;
     std::vector<std::string> allowed_values_;
+    bool is_bool_field_ = false;
+    bool has_dom_range_ = false;
+    int64_t dom_min_ = 0;
+    int64_t dom_max_ = 0;
+    uint64_t dom_align_ = 0;
+    uint64_t dom_nonzero_mask_ = 0;
+    uint64_t dom_zero_mask_ = 0;
 };
 
+struct ReflexInitOptions {
+    ReflexConfig config;
+    bool with_copy_head = false;
+    bool with_copy_next = false;
+    int copy_dim = 16;
+    uint64_t seed = 0x517cc1b727220a95ULL;
+};
+
+// Initialize a fresh standalone byte-level BPE ReflexModel checkpoint directory
+// (config.json, tokenizer.json, model.safetensors) ready for load() & ReflexTrainer.
+bool init_reflex_checkpoint(const std::string& dir,
+                            const ReflexInitOptions& opts = {},
+                            std::string* err = nullptr);
+
 class ReflexModel {
+    friend class ReflexTrainer;
 public:
     ~ReflexModel();
     ReflexModel(const ReflexModel&) = delete;

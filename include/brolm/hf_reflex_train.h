@@ -44,6 +44,9 @@ public:
 
     void save(const std::string& out_dir) const;
     std::unique_ptr<ReflexModel> load_model() const;
+    // In-place GPU D2D weight synchronization into an existing live ReflexModel
+    // (casts FP32 weights -> dst compute dtype, updates host embed tables, resets KV cache).
+    bool sync_to_model(ReflexModel& dst, std::string* err = nullptr) const;
 
     const ReflexConfig& config() const { return cfg_; }
     brotensor::Device device() const { return dev_; }
