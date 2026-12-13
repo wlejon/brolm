@@ -73,7 +73,7 @@ static void decorateClipModel(ObjectBuilder& b) {
         if (prompts.empty())
             return ev::throwTypeError("encodeText: text must be a non-empty string or array of strings");
 
-        try {
+        return callLmOp("encodeText: ", [&]() -> Value {
             brotensor::DeviceScope scope(w->device);
             if (prompts.size() == 1 && ev::isString(a[0])) {
                 w->scorer->set_prompt(prompts[0]);
@@ -86,9 +86,7 @@ static void decorateClipModel(ObjectBuilder& b) {
                 const auto& feat = w->scorer->text_feature();
                 return makeFloat32Array(feat.data(), feat.size());
             });
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("encodeText: ") + e.what());
-        }
+        });
     });
 
     b.def("encodeImage", 1, [](Value self, std::span<const Value> a) -> Value {
@@ -102,14 +100,12 @@ static void decorateClipModel(ObjectBuilder& b) {
         if (!readImageArg(a[0], rgba, width, height, err))
             return ev::throwTypeError(err);
 
-        try {
+        return callLmOp("encodeImage: ", [&]() -> Value {
             brotensor::DeviceScope scope(w->device);
             std::vector<float> nchw = rgbaToNchwSigned(rgba, width, height);
             std::vector<float> feat = w->scorer->encode_image(nchw, height, width);
             return makeFloat32Array(feat.data(), feat.size());
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("encodeImage: ") + e.what());
-        }
+        });
     });
 
     // encodeImages([img, ...]) -> [Float32Array, ...]: encodeImage over many
@@ -137,15 +133,13 @@ static void decorateClipModel(ObjectBuilder& b) {
             refs[i] = { nchw[i].data(), height, width };
         }
 
-        try {
+        return callLmOp("encodeImages: ", [&]() -> Value {
             brotensor::DeviceScope scope(w->device);
             std::vector<std::vector<float>> feats = w->scorer->encode_images(refs);
             return hostArrayOf(feats.size(), [&](size_t i) {
                 return makeFloat32Array(feats[i].data(), feats[i].size());
             });
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("encodeImages: ") + e.what());
-        }
+        });
     });
 
     auto scoreFn = [](Value self, std::span<const Value> a) -> Value {
@@ -175,7 +169,7 @@ static void decorateClipModel(ObjectBuilder& b) {
         if (prompts.empty())
             return ev::throwTypeError("score: text must be a string or array of strings");
 
-        try {
+        return callLmOp("score: ", [&]() -> Value {
             brotensor::DeviceScope scope(w->device);
             std::vector<float> nchw = rgbaToNchwSigned(rgba, width, height);
 
@@ -190,9 +184,7 @@ static void decorateClipModel(ObjectBuilder& b) {
                 float s = w->scorer->score(nchw, height, width);
                 return ev::fromDouble(s);
             });
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("score: ") + e.what());
-        }
+        });
     };
 
     b.def("score", 2, scoreFn);
@@ -292,13 +284,11 @@ static void decorateNllbModel(ObjectBuilder& b) {
             });
         }
 
-        try {
+        return callLmOp("translate: ", [&]() -> Value {
             brotensor::DeviceScope scope(w->device);
             std::string out = w->tr->translate(text, src, tgt, bopts);
             return ev::fromUtf8(out);
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("translate: ") + e.what());
-        }
+        });
     });
 }
 
@@ -342,7 +332,7 @@ static void decorateT5Model(ObjectBuilder& b) {
         }
         if (maxLen <= 0) maxLen = 512;
 
-        try {
+        return callLmOp("encode: ", [&]() -> Value {
             std::vector<int32_t> ids = w->tok->encode(text, maxLen);
             const int L = static_cast<int>(ids.size());
             brotensor::DeviceScope scope(w->device);
@@ -357,9 +347,7 @@ static void decorateT5Model(ObjectBuilder& b) {
             res.set("dim", ev::fromDouble(w->dModel));
             res.set("ids", makeInt32Array(ids.data(), ids.size()));
             return res.build();
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("encode: ") + e.what());
-        }
+        });
     });
 }
 
@@ -596,29 +584,30 @@ Value js_loadClip(Value, std::span<const Value> a) {
     }
 
     // An unknown hidden_act throws from the parsers; report it as a load error.
-    try {
-        if (!configPath.empty() && std::filesystem::exists(configPath)) {
-            std::ifstream ifs(configPath);
-            if (ifs.is_open()) {
-                std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-                auto rootJson = brotensor::json::parse(content);
-                parseClipConfigJson(rootJson, textCfg, visionCfg, scoreCfg);
+    std::string cfgErr;
+    if (!runLmCpp(cfgErr, [&] {
+            if (!configPath.empty() && std::filesystem::exists(configPath)) {
+                std::ifstream ifs(configPath);
+                if (ifs.is_open()) {
+                    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                    auto rootJson = brotensor::json::parse(content);
+                    parseClipConfigJson(rootJson, textCfg, visionCfg, scoreCfg);
+                }
             }
-        }
 
-        Value cVal = ev::getProperty(opts, "config");
-        if (ev::isObject(cVal)) {
-            parseClipConfigJs(cVal, textCfg, visionCfg, scoreCfg);
-        }
-    } catch (const std::exception& e) {
-        return ev::throwError(std::string("loadClip: ") + e.what());
+            Value cVal = ev::getProperty(opts, "config");
+            if (ev::isObject(cVal)) {
+                parseClipConfigJs(cVal, textCfg, visionCfg, scoreCfg);
+            }
+        })) {
+        return ev::throwError("loadClip: " + cfgErr);
     }
 
     Value pdVal = ev::getProperty(opts, "projectionDim");
     if (!ev::isNumber(pdVal)) pdVal = ev::getProperty(opts, "projection_dim");
     if (ev::isNumber(pdVal)) scoreCfg.projection_dim = static_cast<int>(ev::toDouble(pdVal));
 
-    try {
+    return callLmOp("loadClip: ", [&]() -> Value {
         auto w = std::make_unique<HostClipModel>();
         w->device = dev;
         brotensor::DeviceScope scope(dev);
@@ -646,9 +635,7 @@ Value js_loadClip(Value, std::span<const Value> a) {
         }
 
         return makeClipModelValue(std::move(w));
-    } catch (const std::exception& e) {
-        return ev::throwError(std::string("loadClip: ") + e.what());
-    }
+    });
 }
 
 Value js_loadNllb(Value, std::span<const Value> a) {
@@ -729,7 +716,7 @@ Value js_loadT5(Value, std::span<const Value> a) {
     if (!parseDeviceOpt(opts, dev, err))
         return ev::throwTypeError(err);
 
-    try {
+    return callLmOp("loadT5: ", [&]() -> Value {
         auto w = std::make_unique<HostT5Model>();
         w->device = dev;
         w->maxLength = maxLength;
@@ -767,9 +754,7 @@ Value js_loadT5(Value, std::span<const Value> a) {
         }
 
         return makeT5ModelValue(std::move(w));
-    } catch (const std::exception& e) {
-        return ev::throwError(std::string("loadT5: ") + e.what());
-    }
+    });
 }
 
 } // namespace brolm::api

@@ -43,11 +43,9 @@ ev::NativeFn stringFactory(const char* name, F make) {
     return [label, make](Value, std::span<const Value> a) -> Value {
         if (a.empty() || !ev::isString(a[0]))
             return ev::throwTypeError("Grammar." + label + "(text): string required");
-        try {
+        return callLmOp("Grammar." + label + ": ", [&]() -> Value {
             return makeGrammarValue(make(ev::toUtf8(a[0])));
-        } catch (const std::exception& e) {
-            return ev::throwError("Grammar." + label + ": " + e.what());
-        }
+        });
     };
 }
 
@@ -55,11 +53,9 @@ template <class F>
 ev::NativeFn plainFactory(const char* name, F make) {
     std::string label = name;
     return [label, make](Value, std::span<const Value>) -> Value {
-        try {
+        return callLmOp("Grammar." + label + ": ", [&]() -> Value {
             return makeGrammarValue(make());
-        } catch (const std::exception& e) {
-            return ev::throwError("Grammar." + label + ": " + e.what());
-        }
+        });
     };
 }
 
@@ -151,11 +147,9 @@ void registerLMGrammarClass() {
             } else if (a.empty() || !ev::isObject(a[0]) || !stringifyJson(a[0], schema)) {
                 return ev::throwTypeError("Grammar.jsonSchema(schema): schema string or object required");
             }
-            try {
+            return callLmOp("Grammar.jsonSchema: ", [&]() -> Value {
                 return makeGrammarValue(brolm::Grammar::json_schema(schema));
-            } catch (const std::exception& e) {
-                return ev::throwError(std::string("Grammar.jsonSchema: ") + e.what());
-            }
+            });
         }, 1, "jsonSchema"));
 
     // choice(options): exactly one of a fixed set of strings.
@@ -166,11 +160,9 @@ void registerLMGrammarClass() {
             std::vector<std::string> options = readStringArray(a[0]);
             if (options.empty())
                 return ev::throwTypeError("Grammar.choice(options): at least one string required");
-            try {
+            return callLmOp("Grammar.choice: ", [&]() -> Value {
                 return makeGrammarValue(brolm::Grammar::choice(options));
-            } catch (const std::exception& e) {
-                return ev::throwError(std::string("Grammar.choice: ") + e.what());
-            }
+            });
         }, 1, "choice"));
 }
 

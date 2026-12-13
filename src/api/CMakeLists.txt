@@ -22,6 +22,7 @@ target_include_directories(brolm_api PUBLIC
 target_link_libraries(brolm_api PUBLIC
     brolm
     brotensor::brotensor
+    brotensor_api
     bronze_runtime_shared
 )
 

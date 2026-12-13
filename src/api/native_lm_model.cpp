@@ -344,11 +344,12 @@ static void decorateLMModel(ObjectBuilder& b) {
         if (n <= 0) return ev::throwRangeError("allocateCache: maxSeqLen must be > 0");
         BusyClaim claim(w->generating);
         if (!claim.ok()) return ev::throwError(std::string("allocateCache: ") + kBusyMessage);
-        try {
-            brotensor::DeviceScope scope(w->device);
-            w->model->allocateCache(n);
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("allocateCache: ") + e.what());
+        std::string err;
+        if (!runLmCpp(err, [&] {
+                brotensor::DeviceScope scope(w->device);
+                w->model->allocateCache(n);
+            })) {
+            return ev::throwError("allocateCache: " + err);
         }
         return ev::undefined();
     });
@@ -371,16 +372,14 @@ static void decorateLMModel(ObjectBuilder& b) {
         BusyClaim claim(w->generating);
         if (!claim.ok()) return ev::throwError(std::string("forward: ") + kBusyMessage);
 
-        try {
+        return callLmOp("forward: ", [&]() -> Value {
             brotensor::DeviceScope scope(w->device);
             brotensor::Tensor logits;
             w->model->forward(prompt.data(), static_cast<int>(prompt.size()), logits);
             brotensor::sync_all();
             std::vector<float> host = downloadFloats(logits);
             return makeFloat32Array(host.data(), host.size());
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("forward: ") + e.what());
-        }
+        });
     });
 
     b.def("generate", 1, [](Value self, std::span<const Value> a) -> Value {
@@ -403,13 +402,11 @@ static void decorateLMModel(ObjectBuilder& b) {
 
         BusyClaim claim(w->generating);
         if (!claim.ok()) return ev::throwError(std::string("generate: ") + kBusyMessage);
-        try {
+        return callLmOp("generate: ", [&]() -> Value {
             brotensor::DeviceScope scope(w->device);
             auto ids = runDecode(*w, prompt, eos_id, opts, nullptr, nullptr, draftStep);
             return makeInt32Array(ids.data(), ids.size());
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("generate: ") + e.what());
-        }
+        });
     });
 
     b.def("generateStream", 2, [](Value self, std::span<const Value> a) -> Value {
@@ -445,13 +442,11 @@ static void decorateLMModel(ObjectBuilder& b) {
 
         BusyClaim claim(w->generating);
         if (!claim.ok()) return ev::throwError(std::string("generateStream: ") + kBusyMessage);
-        try {
+        return callLmOp("generateStream: ", [&]() -> Value {
             brotensor::DeviceScope scope(w->device);
             auto ids = runDecode(*w, prompt, eos_id, opts, hook, nullptr, draftStep);
             return makeInt32Array(ids.data(), ids.size());
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("generateStream: ") + e.what());
-        }
+        });
     });
 }
 
@@ -597,10 +592,9 @@ void registerLMModelClasses() {
 }
 
 Value js_init(Value, std::span<const Value>) {
-    try {
-        brotensor::init();
-    } catch (const std::exception& e) {
-        return ev::throwError(std::string("bro.lm.init: ") + e.what());
+    std::string err;
+    if (!runLmCpp(err, [] { brotensor::init(); })) {
+        return ev::throwError("bro.lm.init: " + err);
     }
     return ev::undefined();
 }

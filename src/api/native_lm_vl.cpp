@@ -102,7 +102,7 @@ static Value vlmGenerate(const VlmOps<HostT, ImageInput>& ops, const char* what,
 
     BusyClaim claim(w->generating);
     if (!claim.ok()) return ev::throwError(std::string(what) + ": " + kBusyMessage);
-    try {
+    return callLmOp(std::string(what) + ": ", [&]() -> Value {
         brotensor::DeviceScope scope(w->device);
         w->vlm->set_generation(opts.max_new_tokens, opts.sampling.temperature,
                                opts.sampling.top_k, opts.sampling.top_p,
@@ -122,9 +122,7 @@ static Value vlmGenerate(const VlmOps<HostT, ImageInput>& ops, const char* what,
                                     : w->vlm->generate_tokens(prompt, inputs);
         std::vector<int32_t> i32(ids.begin(), ids.end());
         return makeInt32Array(i32.data(), i32.size());
-    } catch (const std::exception& e) {
-        return ev::throwError(std::string(what) + ": " + e.what());
-    }
+    });
 }
 
 template <class HostT, class ImageInput>
@@ -173,12 +171,10 @@ static void decorateVlm(ObjectBuilder& b, const VlmOps<HostT, ImageInput>& ops) 
             return ev::throwTypeError("encode(text, addSpecial?): text string required");
         std::string text = ev::toUtf8(a[0]);
         bool addSpecial = (a.size() >= 2) && ev::toBool(a[1]);
-        try {
+        return callLmOp("encode: ", [&]() -> Value {
             auto ids = w->vlm->tokenizer().encode(text, addSpecial);
             return makeInt32Array(ids.data(), ids.size());
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("encode: ") + e.what());
-        }
+        });
     });
 
     b.def("decode", 1, [ops](Value self, std::span<const Value> a) -> Value {
@@ -186,11 +182,9 @@ static void decorateVlm(ObjectBuilder& b, const VlmOps<HostT, ImageInput>& ops) 
         if (!w || !w->vlm) return ev::throwTypeError(std::string("decode: not a ") + ops.className);
         if (a.empty()) return ev::throwTypeError("decode(ids): ids required");
         std::vector<int32_t> ids = readInt32Array(a[0]);
-        try {
+        return callLmOp("decode: ", [&]() -> Value {
             return ev::fromUtf8(w->vlm->tokenizer().decode(ids));
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("decode: ") + e.what());
-        }
+        });
     });
 
     b.def("generate", 1, [ops](Value self, std::span<const Value> a) -> Value {

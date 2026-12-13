@@ -704,6 +704,29 @@ void shutdownLMJobs();
 // (a failure is never silent).
 void reportJobError(AsyncJob& job, const std::string& message);
 
+// Run a C++ LM operation without calling ev::throwError inside a catch block.
+template <typename Fn>
+inline bool runLmCpp(std::string& errOut, Fn&& fn) {
+    try {
+        fn();
+        return true;
+    } catch (const std::exception& e) {
+        errOut = e.what();
+        return false;
+    }
+}
+
+template <typename Fn>
+inline Value callLmOp(const std::string& prefix, Fn&& fn) {
+    std::string errMsg;
+    try {
+        return fn();
+    } catch (const std::exception& e) {
+        errMsg = e.what();
+    }
+    return ev::throwError(prefix + errMsg);
+}
+
 // A loader's shared shape. Synchronous unless opts.onReady is a function:
 // then `build` runs on a worker thread, the call returns an AsyncHandle, and
 // on a later tick onReady(wrap(built)) fires on this thread, or
@@ -718,13 +741,11 @@ Value runLoad(std::span<const Value> a, size_t optsIdx, const char* what,
         onError.set(ev::getProperty(a[optsIdx], "onError"));
     }
     if (!ev::isFunction(onReady.get())) {
-        try {
+        return callLmOp(std::string(what) + ": ", [&]() -> Value {
             Built b;
             build(b);
             return wrap(b);
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string(what) + ": " + e.what());
-        }
+        });
     }
     auto job = newAsyncJob();
     job->onDone.set(onReady.get());

@@ -92,12 +92,10 @@ static void decorateQwenTokenizer(ObjectBuilder& b) {
             return ev::throwTypeError("encode(text, addSpecial?): text required");
         std::string text = ev::toUtf8(a[0]);
         bool addSpecial = (a.size() >= 2) && ev::toBool(a[1]);
-        try {
+        return callLmOp("encode: ", [&]() -> Value {
             auto ids = w->tok->encode(text, addSpecial);
             return makeInt32Array(ids.data(), ids.size());
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("encode: ") + e.what());
-        }
+        });
     });
 
     b.def("decode", 1, [](Value self, std::span<const Value> a) -> Value {
@@ -105,11 +103,9 @@ static void decorateQwenTokenizer(ObjectBuilder& b) {
         if (!w || !w->tok) return ev::throwTypeError("decode: not a QwenTokenizer");
         if (a.empty()) return ev::throwTypeError("decode(ids): ids required");
         std::vector<int32_t> ids = readInt32Array(a[0]);
-        try {
+        return callLmOp("decode: ", [&]() -> Value {
             return ev::fromUtf8(w->tok->decode(ids));
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("decode: ") + e.what());
-        }
+        });
     });
 
     b.def("applyChatTemplate", 1, [](Value self, std::span<const Value> a) -> Value {
@@ -119,11 +115,9 @@ static void decorateQwenTokenizer(ObjectBuilder& b) {
             return ev::throwTypeError("applyChatTemplate(messages, addGenerationPrompt?): messages array required");
         auto msgs = readChatMessages(a[0]);
         bool addGen = (a.size() < 2) ? true : ev::toBool(a[1]);
-        try {
+        return callLmOp("applyChatTemplate: ", [&]() -> Value {
             return ev::fromUtf8(w->tok->apply_chat_template(msgs, addGen));
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("applyChatTemplate: ") + e.what());
-        }
+        });
     });
 }
 
@@ -152,12 +146,10 @@ static void decorateMistralTokenizer(ObjectBuilder& b) {
             return ev::throwTypeError("encode(text, addSpecial?): text required");
         std::string text = ev::toUtf8(a[0]);
         bool addSpecial = (a.size() >= 2) && ev::toBool(a[1]);
-        try {
+        return callLmOp("encode: ", [&]() -> Value {
             auto ids = w->tok->encode(text, addSpecial);
             return makeInt32Array(ids.data(), ids.size());
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("encode: ") + e.what());
-        }
+        });
     });
 
     b.def("decode", 1, [](Value self, std::span<const Value> a) -> Value {
@@ -165,11 +157,9 @@ static void decorateMistralTokenizer(ObjectBuilder& b) {
         if (!w || !w->tok) return ev::throwTypeError("decode: not a MistralTokenizer");
         if (a.empty()) return ev::throwTypeError("decode(ids): ids required");
         std::vector<int32_t> ids = readInt32Array(a[0]);
-        try {
+        return callLmOp("decode: ", [&]() -> Value {
             return ev::fromUtf8(w->tok->decode(ids));
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("decode: ") + e.what());
-        }
+        });
     });
 
     b.def("applyChatTemplate", 1, [](Value self, std::span<const Value> a) -> Value {
@@ -179,11 +169,9 @@ static void decorateMistralTokenizer(ObjectBuilder& b) {
             return ev::throwTypeError("applyChatTemplate(messages, addGenerationPrompt?): messages array required");
         auto msgs = readChatMessages(a[0]);
         bool addGen = (a.size() < 2) ? true : ev::toBool(a[1]);
-        try {
+        return callLmOp("applyChatTemplate: ", [&]() -> Value {
             return ev::fromUtf8(w->tok->apply_chat_template(msgs, addGen));
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("applyChatTemplate: ") + e.what());
-        }
+        });
     });
 }
 
@@ -220,12 +208,10 @@ static void decorateGemmaTokenizer(ObjectBuilder& b) {
             return ev::throwTypeError("encode(text, addBos?): text required");
         std::string text = ev::toUtf8(a[0]);
         bool addBos = (a.size() < 2) ? true : ev::toBool(a[1]);
-        try {
+        return callLmOp("encode: ", [&]() -> Value {
             auto ids = w->tok->encode(text, addBos, /*add_eos=*/false);
             return makeInt32Array(ids.data(), ids.size());
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("encode: ") + e.what());
-        }
+        });
     });
 
     // decode(ids, skipSpecial = false): skipSpecial drops the control tokens
@@ -237,11 +223,9 @@ static void decorateGemmaTokenizer(ObjectBuilder& b) {
         if (a.empty()) return ev::throwTypeError("decode(ids, skipSpecial?): ids required");
         const bool skipSpecial = a.size() >= 2 && ev::toBool(a[1]);
         std::vector<int32_t> ids = readInt32Array(a[0]);
-        try {
+        return callLmOp("decode: ", [&]() -> Value {
             return ev::fromUtf8(w->tok->decode(ids, skipSpecial));
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("decode: ") + e.what());
-        }
+        });
     });
 
     // isSpecial(id): true for a control token (an added token the
@@ -299,12 +283,10 @@ static void decorateLlama3Tokenizer(ObjectBuilder& b) {
             return ev::throwTypeError("encode(text, addBos?): text required");
         std::string text = ev::toUtf8(a[0]);
         bool addBos = (a.size() < 2) ? true : ev::toBool(a[1]);
-        try {
+        return callLmOp("encode: ", [&]() -> Value {
             auto ids = w->tok->encode(text, addBos);
             return makeInt32Array(ids.data(), ids.size());
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("encode: ") + e.what());
-        }
+        });
     });
 
     b.def("decode", 1, [](Value self, std::span<const Value> a) -> Value {
@@ -312,11 +294,9 @@ static void decorateLlama3Tokenizer(ObjectBuilder& b) {
         if (!w || !w->tok) return ev::throwTypeError("decode: not a Llama3Tokenizer");
         if (a.empty()) return ev::throwTypeError("decode(ids): ids required");
         std::vector<int32_t> ids = readInt32Array(a[0]);
-        try {
+        return callLmOp("decode: ", [&]() -> Value {
             return ev::fromUtf8(w->tok->decode(ids));
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("decode: ") + e.what());
-        }
+        });
     });
 
     b.def("applyChatTemplate", 1, [](Value self, std::span<const Value> a) -> Value {
@@ -326,11 +306,9 @@ static void decorateLlama3Tokenizer(ObjectBuilder& b) {
             return ev::throwTypeError("applyChatTemplate(messages, addGenerationPrompt?): messages array required");
         auto msgs = readChatMessages(a[0]);
         bool addGen = (a.size() < 2) ? true : ev::toBool(a[1]);
-        try {
+        return callLmOp("applyChatTemplate: ", [&]() -> Value {
             return ev::fromUtf8(w->tok->apply_chat_template(msgs, addGen));
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("applyChatTemplate: ") + e.what());
-        }
+        });
     });
 }
 
@@ -349,7 +327,7 @@ Value js_loadTokenizer(Value, std::span<const Value> a) {
     if (a.empty() || (!ev::isObject(a[0]) && !ev::isString(a[0])))
         return ev::throwTypeError("loadTokenizer(opts): opts object or path required");
 
-    try {
+    return callLmOp("loadTokenizer: ", [&]() -> Value {
         if (ev::isString(a[0])) {
             std::string p = resolvePath(ev::toUtf8(a[0]));
             if (PathRefusal r = checkReadAccess({p})) return throwRefusal(r);
@@ -378,9 +356,7 @@ Value js_loadTokenizer(Value, std::span<const Value> a) {
         }
 
         return ev::throwTypeError("loadTokenizer: opts.vocabPath + opts.mergesPath or opts.tokenizerPath required");
-    } catch (const std::exception& e) {
-        return ev::throwError(std::string("loadTokenizer: ") + e.what());
-    }
+    });
 }
 
 Value js_loadLlama3Tokenizer(Value, std::span<const Value> a) {
@@ -398,13 +374,11 @@ Value js_loadLlama3Tokenizer(Value, std::span<const Value> a) {
     path = resolvePath(path);
     if (PathRefusal r = checkReadAccess({path})) return throwRefusal(r);
 
-    try {
+    return callLmOp("loadLlama3Tokenizer: ", [&]() -> Value {
         auto tok = std::make_unique<brolm::llama3::Tokenizer>(
             brolm::llama3::Tokenizer::load(path));
         return makeLlama3TokenizerValue(std::move(tok));
-    } catch (const std::exception& e) {
-        return ev::throwError(std::string("loadLlama3Tokenizer: ") + e.what());
-    }
+    });
 }
 
 } // namespace brolm::api

@@ -398,12 +398,10 @@ void decorateLayaModel(ObjectBuilder& b) {
         if (!sched) return ev::throwTypeError(err);
         Call c;
         if (!readCall(a, c, err)) return ev::throwTypeError("predict: " + err);
-        try {
+        return callLmOp("predict: ", [&]() -> Value {
             const laya::ScheduledResult r = sched->predict(c.state, c.questions, c.opts);
             return buildResult(r, c.questions);
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("predict: ") + e.what());
-        }
+        });
     });
 
     // predictAsync(state, questions, options?) -> Promise<result>, settled on
@@ -556,13 +554,11 @@ Value js_loadLaya(Value, std::span<const Value> a) {
         if (refused) return throwRefusal(refused);
         return err.find("path string") != std::string::npos ? ev::throwTypeError(err) : ev::throwError(err);
     }
-    try {
+    return callLmOp("loadLaya: ", [&]() -> Value {
         auto sched = std::make_shared<laya::Scheduler>(path, so);
         sched->wait_ready();
         return makeLayaModelValue(std::move(sched));
-    } catch (const std::exception& e) {
-        return ev::throwError(std::string("loadLaya: ") + e.what());
-    }
+    });
 }
 
 // Promise<LayaModel>: the replicas load and pre-warm on their device threads.

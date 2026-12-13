@@ -10,7 +10,7 @@
 // guided inductive synthesis (CEGIS) with custom predicate callbacks.
 
 #include <brolm/grammar.h>
-#include <verify/bv_solver.hpp>
+#include <brass/verify/bv_solver.hpp>
 
 #include <cstdint>
 #include <functional>

@@ -115,7 +115,7 @@ static void decorateReflexModel(ObjectBuilder& b) {
             double d = 0;
             if (propNumber(a[1], "eosId", d)) eos_id = static_cast<int>(d);
         }
-        try {
+        return callLmOp("LMReflexModel.generate: ", [&]() -> Value {
             brotensor::DeviceScope scope(w->device);
             const std::vector<std::string>* pieces = (opts.grammar || opts.validator) ? &w->shortlistPieces() : nullptr;
             auto dec_fn = [tok = w->tok](int32_t id) { return tok->decode(std::vector<int32_t>{id}); };
@@ -123,9 +123,7 @@ static void decorateReflexModel(ObjectBuilder& b) {
             const std::vector<int32_t>* peers = w->tok ? &w->tok->space_peer_ids() : nullptr;
             auto ids = w->model->generate(prompt, eos_id, opts, pieces, dec_fn, nullptr, nullptr, enc_fn, peers);
             return makeInt32Array(ids.data(), ids.size());
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("LMReflexModel.generate: ") + e.what());
-        }
+        });
     });
 
     b.def("resetCache", 0, [](Value self, std::span<const Value>) -> Value {
@@ -244,7 +242,7 @@ static void decorateReflexModel(ObjectBuilder& b) {
                 }
             }
         }
-        try {
+        return callLmOp("LMReflexModel.scoreCandidates: ", [&]() -> Value {
             brotensor::DeviceScope scope(w->device);
             const std::vector<int32_t>* peers = w->tok ? &w->tok->space_peer_ids() : nullptr;
             auto r = w->model->score_candidates(prefix, suffixes, posTok, negTok, peers);
@@ -277,9 +275,7 @@ static void decorateReflexModel(ObjectBuilder& b) {
             out.set("policyMargins", makeFloat32Array(r.margins.data(), r.margins.size()));
             out.set("margins", makeFloat32Array(fusedMargins.data(), fusedMargins.size()));
             return out.build();
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("LMReflexModel.scoreCandidates: ") + e.what());
-        }
+        });
     });
 
     b.def("benchStepMs", 0, [](Value self, std::span<const Value> a) -> Value {
@@ -287,12 +283,10 @@ static void decorateReflexModel(ObjectBuilder& b) {
         if (!w || !w->model) return ev::throwTypeError("LMReflexModel.benchStepMs: not an LMReflexModel");
         int steps = 128;
         if (!a.empty() && ev::isNumber(a[0])) steps = std::max(1, static_cast<int>(ev::toDouble(a[0])));
-        try {
+        return callLmOp("LMReflexModel.benchStepMs: ", [&]() -> Value {
             brotensor::DeviceScope scope(w->device);
             return ev::fromDouble(w->model->bench_step_ms(steps));
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("LMReflexModel.benchStepMs: ") + e.what());
-        }
+        });
     });
 }
 
@@ -364,7 +358,7 @@ static void decorateReflexTrainer(ObjectBuilder& b) {
         if (seqs.empty())
             return ev::throwTypeError("LMReflexTrainer.trainStep: no valid {prompt,target} or {promptIds,targetIds} examples");
 
-        try {
+        return callLmOp("LMReflexTrainer.trainStep: ", [&]() -> Value {
             brotensor::DeviceScope scope(w->device);
             const std::vector<int32_t>* peers = w->tok ? &w->tok->space_peer_ids() : nullptr;
             const auto m = w->trainer->train_step(seqs, prompt_lens, lr_override, peers);
@@ -373,9 +367,7 @@ static void decorateReflexTrainer(ObjectBuilder& b) {
             out.set("activeTokens", ev::fromDouble(m.active_tokens));
             out.set("step", ev::fromDouble(m.step));
             return out.build();
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("LMReflexTrainer.trainStep: ") + e.what());
-        }
+        });
     });
 
     b.def("save", 1, [](Value self, std::span<const Value> a) -> Value {
@@ -384,19 +376,17 @@ static void decorateReflexTrainer(ObjectBuilder& b) {
         if (a.empty() || !ev::isString(a[0])) return ev::throwTypeError("LMReflexTrainer.save(outDir): outDir string required");
         const std::string outDir = resolvePath(ev::toUtf8(a[0]));
         if (PathRefusal r = checkWriteAccess({outDir})) return throwRefusal(r);
-        try {
+        return callLmOp("LMReflexTrainer.save: ", [&]() -> Value {
             brotensor::DeviceScope scope(w->device);
             w->trainer->save(outDir);
             return ev::undefined();
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("LMReflexTrainer.save: ") + e.what());
-        }
+        });
     });
 
     b.def("loadModel", 0, [](Value self, std::span<const Value>) -> Value {
         auto* w = hostReflexTrainerOf(self);
         if (!w || !w->trainer) return ev::throwTypeError("LMReflexTrainer.loadModel: not an LMReflexTrainer");
-        try {
+        return callLmOp("LMReflexTrainer.loadModel: ", [&]() -> Value {
             auto hw = std::make_unique<HostReflexModel>();
             hw->device = w->device;
             {
@@ -406,9 +396,7 @@ static void decorateReflexTrainer(ObjectBuilder& b) {
             hw->tok = w->tok;
             hw->defaultEos = hw->model->config().eos_token_id;
             return g_reflexModelClass.createInstance(std::move(hw));
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("LMReflexTrainer.loadModel: ") + e.what());
-        }
+        });
     });
 
     b.def("syncToModel", 1, [](Value self, std::span<const Value> a) -> Value {
@@ -455,7 +443,7 @@ Value js_loadReflex(Value, std::span<const Value> a) {
         if (PathRefusal r = checkReadAccess({tokPath})) return throwRefusal(r);
     }
 
-    try {
+    return callLmOp("loadReflex: ", [&]() -> Value {
         auto hw = std::make_unique<HostReflexModel>();
         hw->device = dev;
         {
@@ -469,9 +457,7 @@ Value js_loadReflex(Value, std::span<const Value> a) {
         res.set("model", g_reflexModelClass.createInstance(std::move(hw)));
         res.set("tokenizer", makeQwenTokenizerValue(tok));
         return res.build();
-    } catch (const std::exception& e) {
-        return ev::throwError(std::string("loadReflex: ") + e.what());
-    }
+    });
 }
 
 Value js_loadReflexTrainer(Value, std::span<const Value> a) {
@@ -504,7 +490,7 @@ Value js_loadReflexTrainer(Value, std::span<const Value> a) {
         if (PathRefusal r = checkReadAccess({tokPath})) return throwRefusal(r);
     }
 
-    try {
+    return callLmOp("loadReflexTrainer: ", [&]() -> Value {
         auto hw = std::make_unique<HostReflexTrainer>();
         hw->device = dev;
         {
@@ -517,9 +503,7 @@ Value js_loadReflexTrainer(Value, std::span<const Value> a) {
         res.set("trainer", g_reflexTrainerClass.createInstance(std::move(hw)));
         res.set("tokenizer", makeQwenTokenizerValue(tok));
         return res.build();
-    } catch (const std::exception& e) {
-        return ev::throwError(std::string("loadReflexTrainer: ") + e.what());
-    }
+    });
 }
 
 Value js_initReflexCheckpoint(Value, std::span<const Value> a) {

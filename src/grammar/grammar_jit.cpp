@@ -13,6 +13,7 @@
 #include <brass/mir/smt_guard_elim.hpp>
 #include <brass/mir/superopt.hpp>
 #include <brass/object/object_writer.hpp>
+#include <brass/target/host_cpu.hpp>
 #include <brass/target/target.hpp>
 #include <brass/target/x64/x64_isel.hpp>
 #include <brass/verify/smt_equiv.hpp>
@@ -51,7 +52,8 @@ brass::cache::CacheKey build_grammar_client_key() {
 std::filesystem::path resolve_kernel_cache_path() {
     brass::cache::ArtifactCache store(resolve_cache_directory(), kGrammarCacheMaxBytes);
     brass::cache::NativeModuleCache cache(store);
-    const brass::cache::NativeOptions native_opts;
+    brass::cache::NativeOptions native_opts;
+    native_opts.key_by_codegen = true;
     return store.path_for(cache.storage_key(build_grammar_client_key(), native_opts));
 }
 
@@ -226,8 +228,8 @@ struct CompiledKernels {
         kopts.enable_bce = true;
         kopts.enable_smt_guard_elim = false; // already run with stats in Stage 2a
         kopts.enable_superopt = false;       // already run with stats in Stage 2b
-        kopts.enable_avx2 = true;
-        kopts.enable_fma = true;
+        kopts.enable_avx2 = brass::host_has_avx2();
+        kopts.enable_fma = brass::host_has_fma();
         kopts.enable_fp_reassociation = false;
         kopts.enable_vectorize = false; // GrammarBuilder already emits f32x8 vector loop
         kopts.enable_slp = false;
@@ -298,7 +300,8 @@ struct CompiledKernels {
         }
 
         const brass::cache::CacheKey client_key = build_grammar_client_key();
-        const brass::cache::NativeOptions native_opts;
+        brass::cache::NativeOptions native_opts;
+        native_opts.key_by_codegen = true;
         stats.cache_file_path =
             disk_store->path_for(native_cache->storage_key(client_key, native_opts)).string();
 

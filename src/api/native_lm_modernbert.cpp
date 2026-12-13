@@ -160,12 +160,12 @@ void decorateModernBert(ObjectBuilder& b) {
         if (a.empty() || !ev::isString(a[0]))
             return ev::throwTypeError("tokenize(text, opts?): text string required");
         EncodeArgs args;
-        std::string err;
-        try {
-            if (!readEncodeArgs(*w, "tokenize", a, args, err)) return ev::throwTypeError(err);
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("tokenize: ") + e.what());
+        std::string err, runErr;
+        bool ok = false;
+        if (!runLmCpp(runErr, [&] { ok = readEncodeArgs(*w, "tokenize", a, args, err); })) {
+            return ev::throwError("tokenize: " + runErr);
         }
+        if (!ok) return ev::throwTypeError(err);
         return makeInt32Array(args.ids.data(), args.ids.size());
     });
 
@@ -173,20 +173,23 @@ void decorateModernBert(ObjectBuilder& b) {
         auto* w = hostModernBertOf(self);
         if (!w || !w->enc || !w->tok) return ev::throwTypeError("encode: not a ModernBertModel");
         EncodeArgs args;
-        std::string err;
+        std::string err, runErr;
         std::vector<float> host;
         int D = 0;
-        try {
-            if (!readEncodeArgs(*w, "encode", a, args, err)) return ev::throwTypeError(err);
-            D = w->enc->config().hidden_size;
-            brotensor::DeviceScope scope(w->device);
-            brotensor::Tensor out;
-            w->enc->forward(args.ids.data(), static_cast<int>(args.ids.size()), out);
-            brotensor::sync_all();
-            host = downloadFloats(out);
-        } catch (const std::exception& e) {
-            return ev::throwError(std::string("encode: ") + e.what());
+        bool ok = false;
+        if (!runLmCpp(runErr, [&] {
+                ok = readEncodeArgs(*w, "encode", a, args, err);
+                if (!ok) return;
+                D = w->enc->config().hidden_size;
+                brotensor::DeviceScope scope(w->device);
+                brotensor::Tensor out;
+                w->enc->forward(args.ids.data(), static_cast<int>(args.ids.size()), out);
+                brotensor::sync_all();
+                host = downloadFloats(out);
+            })) {
+            return ev::throwError("encode: " + runErr);
         }
+        if (!ok) return ev::throwTypeError(err);
         const std::size_t L = args.ids.size();
 
         ObjectBuilder res;

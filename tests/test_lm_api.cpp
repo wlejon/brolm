@@ -933,11 +933,11 @@ static void test_generate_and_cancel() {
         void forwardLast(const int32_t*, int, brotensor::Tensor& out) override { out = brotensor::Tensor::mat(1, 8); }
     };
     ev::Persistent unVal(brolm::api::g_lmModelClass.createInstance(std::make_unique<brolm::api::HostLMModel>()));
-    ev::setGlobalValue("__unloadedLM", unVal.get());
+    ev::registerGlobal("__unloadedLM", unVal.get());
     auto loaded = std::make_unique<brolm::api::HostLMModel>();
     loaded->weights_loaded = true; loaded->model = std::make_unique<FakeDecoder>();
     ev::Persistent ldVal(brolm::api::g_lmModelClass.createInstance(std::move(loaded)));
-    ev::setGlobalValue("__loadedLM", ldVal.get());
+    ev::registerGlobal("__loadedLM", ldVal.get());
     ev::CallResult r = bronze::eval::evalScript(R"JS(
         (function() {
             let err = null;
