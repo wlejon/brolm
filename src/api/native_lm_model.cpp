@@ -114,9 +114,12 @@ void tickLMAsync() {
     for (const auto& job : jobs) {
         if (job->ticking) continue;
         job->ticking = true;
+        struct TickReset {
+            AsyncJob* j;
+            ~TickReset() { j->ticking = false; }
+        } tickGuard{job.get()};
         deliverTokens(*job);
         if (!job->core->done.load(std::memory_order_acquire)) {
-            job->ticking = false;
             continue;
         }
         if (job->worker.joinable()) job->worker.join();
@@ -130,14 +133,18 @@ void tickLMAsync() {
             job->busy->store(false, std::memory_order_release);
             job->busy = nullptr;
         }
+        struct FinalizeGuard {
+            AsyncJob* j;
+            ~FinalizeGuard() {
+                j->onToken.set(ev::undefined());
+                j->onDone.set(ev::undefined());
+                j->onError.set(ev::undefined());
+                j->keep.set(ev::undefined());
+                j->core->handle->finished.store(true, std::memory_order_release);
+                j->core->handle->notify();
+            }
+        } finGuard{job.get()};
         if (job->finish) job->finish(*job);
-
-        job->onToken.set(ev::undefined());
-        job->onDone.set(ev::undefined());
-        job->onError.set(ev::undefined());
-        job->keep.set(ev::undefined());
-        job->core->handle->finished.store(true, std::memory_order_release);
-        job->core->handle->notify();
     }
 }
 
@@ -340,8 +347,10 @@ static void decorateLMModel(ObjectBuilder& b) {
         if (!w || !w->model) return ev::throwTypeError("allocateCache: not an LMModel");
         if (a.empty() || !ev::isNumber(a[0]))
             return ev::throwTypeError("allocateCache(maxSeqLen): number required");
-        const int32_t n = static_cast<int32_t>(ev::toDouble(a[0]));
-        if (n <= 0) return ev::throwRangeError("allocateCache: maxSeqLen must be > 0");
+        const double dn = ev::toDouble(a[0]);
+        if (!std::isfinite(dn) || dn <= 0.0 || dn > static_cast<double>(1 << 24))
+            return ev::throwRangeError("allocateCache: maxSeqLen must be in (0, 16777216]");
+        const int32_t n = static_cast<int32_t>(dn);
         BusyClaim claim(w->generating);
         if (!claim.ok()) return ev::throwError(std::string("allocateCache: ") + kBusyMessage);
         std::string err;
@@ -388,16 +397,18 @@ static void decorateLMModel(ObjectBuilder& b) {
         if (!w->weights_loaded) return ev::throwError("generate: weights not loaded");
         if (a.empty()) return ev::throwTypeError("generate(promptIds, opts?): promptIds required");
 
-        std::vector<int32_t> prompt = readInt32Array(a[0]);
+        ev::Persistent arg0P(a[0]);
+        ev::Persistent optsP(a.size() >= 2 ? a[1] : ev::undefined());
+        std::vector<int32_t> prompt = readInt32Array(arg0P.get());
         if (prompt.empty()) return ev::throwTypeError("generate: promptIds must be non-empty");
 
         brolm::qwen::GenerateOptions opts;
         int eos_id = w->defaultEos;
         int draftStep = -1;
-        if (a.size() >= 2 && ev::isObject(a[1])) {
-            opts = parseGenerateOptions(a[1]);
-            eos_id = eosFor(*w, a[1]);
-            draftStep = draftStepFor(a[1]);
+        if (ev::isObject(optsP.get())) {
+            opts = parseGenerateOptions(optsP.get());
+            eos_id = eosFor(*w, optsP.get());
+            draftStep = draftStepFor(optsP.get());
         }
 
         BusyClaim claim(w->generating);
@@ -415,22 +426,25 @@ static void decorateLMModel(ObjectBuilder& b) {
         if (!w->weights_loaded) return ev::throwError("generateStream: weights not loaded");
         if (a.size() < 2) return ev::throwTypeError("generateStream(promptIds, opts, onToken): required args missing");
 
-        std::vector<int32_t> prompt = readInt32Array(a[0]);
+        ev::Persistent arg0P(a[0]);
+        ev::Persistent arg1P(a[1]);
+        ev::Persistent arg2P(a.size() >= 3 ? a[2] : ev::undefined());
+        std::vector<int32_t> prompt = readInt32Array(arg0P.get());
         if (prompt.empty()) return ev::throwTypeError("generateStream: promptIds must be non-empty");
 
         // generateStream(ids, onToken) or generateStream(ids, opts, onToken).
-        const size_t cbIdx = (a.size() >= 3 && ev::isFunction(a[2])) ? 2 : 1;
-        if (!ev::isFunction(a[cbIdx]))
+        const bool hasThree = a.size() >= 3 && ev::isFunction(arg2P.get());
+        ev::Persistent tokenCb(hasThree ? arg2P.get() : arg1P.get());
+        if (!ev::isFunction(tokenCb.get()))
             return ev::throwTypeError("generateStream: onToken callback must be a function");
-        ev::Persistent tokenCb(a[cbIdx]);
 
         brolm::qwen::GenerateOptions opts;
         int eos_id = w->defaultEos;
         int draftStep = -1;
-        if (cbIdx == 2 && ev::isObject(a[1])) {
-            opts = parseGenerateOptions(a[1]);
-            eos_id = eosFor(*w, a[1]);
-            draftStep = draftStepFor(a[1]);
+        if (hasThree && ev::isObject(arg1P.get())) {
+            opts = parseGenerateOptions(arg1P.get());
+            eos_id = eosFor(*w, arg1P.get());
+            draftStep = draftStepFor(arg1P.get());
         }
 
         std::function<bool(int32_t)> hook = [&tokenCb](int32_t id) -> bool {
@@ -605,16 +619,18 @@ Value js_loadQwen(Value, std::span<const Value> a) {
     const std::string path = resolvePath(ev::toUtf8(a[0]));
     if (PathRefusal r = checkReadAccess({path})) return throwRefusal(r);
 
+    ev::Persistent optsP(a.size() >= 2 ? a[1] : ev::undefined());
     brotensor::init();
     brotensor::Device dev = autoDevice();
-    if (a.size() >= 2) {
+    if (ev::isObject(optsP.get())) {
         std::string err;
-        if (!parseDeviceOpt(a[1], dev, err))
+        if (!parseDeviceOpt(optsP.get(), dev, err))
             return ev::throwTypeError(err);
     }
 
+    const Value loadArgs[2] = { ev::undefined(), optsP.get() };
     using B = BuiltLM<brolm::qwen::Tokenizer>;
-    return runLoad<B>(a, 1, "loadQwen",
+    return runLoad<B>(std::span<const Value>(loadArgs, 2), 1, "loadQwen",
         [path, dev](B& b) { buildQwen(path, dev, b); },
         [](B& b) { return wrapPair(b, [](auto& t) { return makeQwenTokenizerValue(t); }); });
 }
@@ -624,17 +640,18 @@ Value js_loadMistral(Value, std::span<const Value> a) {
         return ev::throwTypeError("loadMistral(ggufPath, opts): path string required");
     const std::string path = resolvePath(ev::toUtf8(a[0]));
 
+    ev::Persistent optsP(a.size() >= 2 ? a[1] : ev::undefined());
     std::string tokPath;
     brotensor::init();
     brotensor::Device dev = autoDevice();
     if (a.size() >= 2) {
-        if (ev::isObject(a[1])) {
-            propString(a[1], "tokenizerPath", tokPath);
+        if (ev::isObject(optsP.get())) {
+            propString(optsP.get(), "tokenizerPath", tokPath);
             std::string err;
-            if (!parseDeviceOpt(a[1], dev, err))
+            if (!parseDeviceOpt(optsP.get(), dev, err))
                 return ev::throwTypeError(err);
-        } else if (ev::isString(a[1])) {
-            tokPath = ev::toUtf8(a[1]);
+        } else if (ev::isString(optsP.get())) {
+            tokPath = ev::toUtf8(optsP.get());
         }
     }
 
@@ -650,8 +667,9 @@ Value js_loadMistral(Value, std::span<const Value> a) {
     if (tokPath.empty())
         return ev::throwTypeError("loadMistral: opts.tokenizerPath (tekken.json) required");
 
+    const Value loadArgs[2] = { ev::undefined(), optsP.get() };
     using B = BuiltLM<brolm::mistral::Tokenizer>;
-    return runLoad<B>(a, 1, "loadMistral",
+    return runLoad<B>(std::span<const Value>(loadArgs, 2), 1, "loadMistral",
         [path, tokPath, dev](B& b) { buildMistral(path, tokPath, dev, b); },
         [](B& b) { return wrapPair(b, [](auto& t) { return makeMistralTokenizerValue(t); }); });
 }
@@ -662,16 +680,18 @@ Value js_loadGemma2(Value, std::span<const Value> a) {
     const std::string dir = resolvePath(ev::toUtf8(a[0]));
     if (PathRefusal r = checkReadAccess({dir})) return throwRefusal(r);
 
+    ev::Persistent optsP(a.size() >= 2 ? a[1] : ev::undefined());
     brotensor::init();
     brotensor::Device dev = autoDevice();
-    if (a.size() >= 2 && ev::isObject(a[1])) {
+    if (ev::isObject(optsP.get())) {
         std::string err;
-        if (!parseDeviceOpt(a[1], dev, err))
+        if (!parseDeviceOpt(optsP.get(), dev, err))
             return ev::throwTypeError(err);
     }
 
+    const Value loadArgs[2] = { ev::undefined(), optsP.get() };
     using B = BuiltLM<brolm::gemma::Tokenizer>;
-    return runLoad<B>(a, 1, "loadGemma2",
+    return runLoad<B>(std::span<const Value>(loadArgs, 2), 1, "loadGemma2",
         [dir, dev](B& b) { buildGemma2(dir, dev, b); },
         [](B& b) { return wrapPair(b, [](auto& t) { return makeGemmaTokenizerValue(t); }); });
 }
@@ -687,14 +707,15 @@ Value js_loadHf(Value, std::span<const Value> a) {
     bool q4Trunk = false;
     brotensor::init();
     brotensor::Device dev = autoDevice();
-    if (a.size() >= 2 && ev::isObject(a[1])) {
-        propString(a[1], "tokenizerPath", tokPath);
-        propString(a[1], "draftPath", draftPath);
+    ev::Persistent hfOptsP(a.size() >= 2 ? a[1] : ev::undefined());
+    if (ev::isObject(hfOptsP.get())) {
+        propString(hfOptsP.get(), "tokenizerPath", tokPath);
+        propString(hfOptsP.get(), "draftPath", draftPath);
         double ds = 0;
-        if (propNumber(a[1], "draftStep", ds)) draftStep = std::max(0, static_cast<int>(ds));
-        propBool(a[1], "q4Trunk", q4Trunk);
+        if (propNumber(hfOptsP.get(), "draftStep", ds)) draftStep = clampDoubleToInt(ds, 0, 1024);
+        propBool(hfOptsP.get(), "q4Trunk", q4Trunk);
         std::string err;
-        if (!parseDeviceOpt(a[1], dev, err))
+        if (!parseDeviceOpt(hfOptsP.get(), dev, err))
             return ev::throwTypeError(err);
     }
     if (PathRefusal r = checkReadAccess({dir})) return throwRefusal(r);
@@ -715,8 +736,9 @@ Value js_loadHf(Value, std::span<const Value> a) {
         if (PathRefusal r = checkReadAccess({tokPath})) return throwRefusal(r);
     }
 
+    const Value hfLoadArgs[2] = { ev::undefined(), hfOptsP.get() };
     using B = BuiltLM<brolm::qwen::Tokenizer>;
-    return runLoad<B>(a, 1, "loadHf",
+    return runLoad<B>(std::span<const Value>(hfLoadArgs, 2), 1, "loadHf",
         [dir, tokPath, draftPath, draftStep, q4Trunk, dev](B& b) {
             buildHf(dir, tokPath, draftPath, draftStep, q4Trunk, dev, b);
         },
@@ -794,27 +816,27 @@ Value js_lm_generate(Value, std::span<const Value> a) {
         return ev::throwTypeError("generate(model, prompt, opts?): model and prompt required");
 
     const bool haveOpts = a.size() >= 3 && ev::isObject(a[2]);
+    ev::Persistent modelP(a[0]);
+    ev::Persistent promptP(a[1]);
+    ev::Persistent optsP(haveOpts ? a[2] : ev::undefined());
     auto job = newAsyncJob();
-    job->keep.set(a[0]);  // the model stays alive until the job is delivered
+    job->keep.set(modelP.get());  // the model stays alive until the job is delivered
     if (haveOpts) {
-        job->onToken.set(ev::getProperty(a[2], "onToken"));
-        job->onDone.set(ev::getProperty(a[2], "onDone"));
-        job->onError.set(ev::getProperty(a[2], "onError"));
+        job->onToken.set(ev::getProperty(optsP.get(), "onToken"));
+        job->onDone.set(ev::getProperty(optsP.get(), "onDone"));
+        job->onError.set(ev::getProperty(optsP.get(), "onError"));
     }
-    const Value noOpts = ev::undefined();
-    const Value& optsVal = haveOpts ? a[2] : noOpts;
-
-    if (auto* w = hostLMModelOf(a[0])) {
+    if (auto* w = hostLMModelOf(modelP.get())) {
         if (!w->model || !w->weights_loaded)
             return ev::throwError("generate: weights not loaded");
-        std::vector<int32_t> prompt = readInt32Array(a[1]);
+        std::vector<int32_t> prompt = readInt32Array(promptP.get());
         if (prompt.empty())
             return ev::throwTypeError("generate: promptIds must be non-empty for LMModel");
-        brolm::qwen::GenerateOptions opts = parseGenerateOptions(optsVal);
+        brolm::qwen::GenerateOptions opts = parseGenerateOptions(optsP.get());
         if (opts.max_new_tokens <= 0)
             return ev::throwTypeError("generate: opts.maxNewTokens must be > 0");
-        const int eos_id = haveOpts ? eosFor(*w, a[2]) : w->defaultEos;
-        const int draftStep = haveOpts ? draftStepFor(a[2]) : -1;
+        const int eos_id = haveOpts ? eosFor(*w, optsP.get()) : w->defaultEos;
+        const int draftStep = haveOpts ? draftStepFor(optsP.get()) : -1;
         // The worker decodes against its own copy of the grammar, taken here
         // on the JS thread, so the JS Grammar object is never read off-thread.
         std::shared_ptr<brolm::Grammar> grammar;
@@ -840,20 +862,20 @@ Value js_lm_generate(Value, std::span<const Value> a) {
 
     auto readVlmArgs = [&](const char* family, std::string& prompt, brolm::qwen::GenerateOptions& opts,
                            std::vector<VlmImage>& images, std::string& err) -> bool {
-        if (!ev::isString(a[1])) {
+        if (!ev::isString(promptP.get())) {
             err = std::string("generate: prompt must be a string for ") + family;
             return false;
         }
-        prompt = ev::toUtf8(a[1]);
-        opts = parseGenerateOptions(optsVal);
+        prompt = ev::toUtf8(promptP.get());
+        opts = parseGenerateOptions(optsP.get());
         if (opts.max_new_tokens <= 0) {
             err = "generate: opts.maxNewTokens must be > 0";
             return false;
         }
-        return readVlmImages(optsVal, images, err);
+        return readVlmImages(optsP.get(), images, err);
     };
 
-    if (auto* q35 = hostQwen35ModelOf(a[0])) {
+    if (auto* q35 = hostQwen35ModelOf(modelP.get())) {
         if (!q35->vlm) return ev::throwError("generate: weights not loaded");
         std::string prompt, err;
         brolm::qwen::GenerateOptions opts;
@@ -866,7 +888,7 @@ Value js_lm_generate(Value, std::span<const Value> a) {
             q35, job, std::move(prompt), opts, std::move(images));
     }
 
-    if (auto* qvl = hostQwen3VLModelOf(a[0])) {
+    if (auto* qvl = hostQwen3VLModelOf(modelP.get())) {
         if (!qvl->vlm) return ev::throwError("generate: weights not loaded");
         std::string prompt, err;
         brolm::qwen::GenerateOptions opts;

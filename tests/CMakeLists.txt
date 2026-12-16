@@ -10,6 +10,7 @@ function(brolm_add_test name)
 endfunction()
 
 brolm_add_test(brolm_test_smoke test_smoke.cpp)
+brolm_add_test(brolm_test_adversarial test_adversarial.cpp)
 brolm_add_test(brolm_test_tokenizer_clip test_tokenizer_clip.cpp)
 brolm_add_test(brolm_test_tokenizer_t5   test_tokenizer_t5.cpp)
 brolm_add_test(brolm_test_tokenizer_nllb test_tokenizer_nllb.cpp)

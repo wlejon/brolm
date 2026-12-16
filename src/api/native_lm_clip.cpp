@@ -253,12 +253,13 @@ static void decorateNllbModel(ObjectBuilder& b) {
         brolm::nllb::BeamOptions bopts;
         ev::Persistent onDone, onError;
         if (a.size() >= 4 && ev::isObject(a[3])) {
+            ev::Persistent optsP(a[3]);
             double d = 0;
-            if (propNumber(a[3], "numBeams", d)) bopts.num_beams = static_cast<int>(d);
-            if (propNumber(a[3], "maxNewTokens", d)) bopts.max_new_tokens = static_cast<int>(d);
-            if (propNumber(a[3], "lengthPenalty", d)) bopts.length_penalty = static_cast<float>(d);
-            onDone.set(ev::getProperty(a[3], "onDone"));
-            onError.set(ev::getProperty(a[3], "onError"));
+            if (propNumber(optsP.get(), "numBeams", d)) bopts.num_beams = clampDoubleToInt(d, 0, 128);
+            if (propNumber(optsP.get(), "maxNewTokens", d)) bopts.max_new_tokens = clampDoubleToInt(d, 0, 1 << 20);
+            if (propNumber(optsP.get(), "lengthPenalty", d)) bopts.length_penalty = static_cast<float>(d);
+            onDone.set(ev::getProperty(optsP.get(), "onDone"));
+            onError.set(ev::getProperty(optsP.get(), "onError"));
         }
         if (bopts.num_beams <= 0) return ev::throwRangeError("translate: opts.numBeams must be > 0");
         if (bopts.max_new_tokens <= 0) return ev::throwRangeError("translate: opts.maxNewTokens must be > 0");
@@ -534,35 +535,34 @@ Value js_loadClip(Value, std::span<const Value> a) {
     if (a.empty() || !ev::isObject(a[0]))
         return ev::throwTypeError("loadClip(opts): opts object required");
 
-    // a[0] is a rooted argument slot: current across every read below.
-    const Value& opts = a[0];
+    ev::Persistent optsP(a[0]);
     std::string vocab, merges;
-    if (!propString(opts, "vocabPath", vocab) || !propString(opts, "mergesPath", merges))
+    if (!propString(optsP.get(), "vocabPath", vocab) || !propString(optsP.get(), "mergesPath", merges))
         return ev::throwTypeError("loadClip: opts.vocabPath and opts.mergesPath required");
     vocab = resolvePath(vocab);
     merges = resolvePath(merges);
 
     std::string weights;
-    if (propString(opts, "weightsPath", weights)) weights = resolvePath(weights);
+    if (propString(optsP.get(), "weightsPath", weights)) weights = resolvePath(weights);
 
     std::string textPath = weights, imagePath = weights, projPath = weights;
     std::string s;
-    if (propString(opts, "textPath", s)) textPath = resolvePath(s);
-    if (propString(opts, "imagePath", s)) imagePath = resolvePath(s);
-    if (propString(opts, "projectionPath", s)) projPath = resolvePath(s);
+    if (propString(optsP.get(), "textPath", s)) textPath = resolvePath(s);
+    if (propString(optsP.get(), "imagePath", s)) imagePath = resolvePath(s);
+    if (propString(optsP.get(), "projectionPath", s)) projPath = resolvePath(s);
 
     if (textPath.empty() || imagePath.empty() || projPath.empty())
         return ev::throwTypeError("loadClip: opts.weightsPath or opts.textPath+imagePath+projectionPath required");
 
     std::string textPrefix = "text_model.", visionPrefix = "vision_model.", projPrefix = "";
-    propString(opts, "textPrefix", textPrefix);
-    propString(opts, "visionPrefix", visionPrefix);
-    propString(opts, "projectionPrefix", projPrefix);
+    propString(optsP.get(), "textPrefix", textPrefix);
+    propString(optsP.get(), "visionPrefix", visionPrefix);
+    propString(optsP.get(), "projectionPrefix", projPrefix);
 
     brotensor::init();
     brotensor::Device dev = autoDevice();
     std::string err;
-    if (!parseDeviceOpt(opts, dev, err))
+    if (!parseDeviceOpt(optsP.get(), dev, err))
         return ev::throwTypeError(err);
 
     brolm::clip::TextEncoderConfig textCfg;
@@ -570,7 +570,7 @@ Value js_loadClip(Value, std::span<const Value> a) {
     brolm::clip_score::Config scoreCfg;
 
     std::string configPath;
-    if (propString(opts, "configPath", configPath) || propString(opts, "config", configPath))
+    if (propString(optsP.get(), "configPath", configPath) || propString(optsP.get(), "config", configPath))
         configPath = resolvePath(configPath);
     if (PathRefusal r = checkReadAccess({vocab, merges, weights, textPath, imagePath, projPath, configPath}))
         return throwRefusal(r);
@@ -602,7 +602,7 @@ Value js_loadClip(Value, std::span<const Value> a) {
                 }
             }
 
-            Value cVal = ev::getProperty(opts, "config");
+            Value cVal = ev::getProperty(optsP.get(), "config");
             if (ev::isObject(cVal)) {
                 parseClipConfigJs(cVal, textCfg, visionCfg, scoreCfg);
             }
@@ -610,9 +610,9 @@ Value js_loadClip(Value, std::span<const Value> a) {
         return ev::throwError("loadClip: " + cfgErr);
     }
 
-    Value pdVal = ev::getProperty(opts, "projectionDim");
-    if (!ev::isNumber(pdVal)) pdVal = ev::getProperty(opts, "projection_dim");
-    if (ev::isNumber(pdVal)) scoreCfg.projection_dim = static_cast<int>(ev::toDouble(pdVal));
+    Value pdVal = ev::getProperty(optsP.get(), "projectionDim");
+    if (!ev::isNumber(pdVal)) pdVal = ev::getProperty(optsP.get(), "projection_dim");
+    if (ev::isNumber(pdVal)) scoreCfg.projection_dim = clampDoubleToInt(ev::toDouble(pdVal), 1, 65536);
 
     return callLmOp("loadClip: ", [&]() -> Value {
         auto w = std::make_unique<HostClipModel>();
@@ -651,16 +651,18 @@ Value js_loadNllb(Value, std::span<const Value> a) {
     const std::string dir = resolvePath(ev::toUtf8(a[0]));
     if (PathRefusal r = checkReadAccess({dir})) return throwRefusal(r);
 
+    ev::Persistent optsP(a.size() >= 2 ? a[1] : ev::undefined());
     brotensor::init();
     brotensor::Device dev = autoDevice();
-    if (a.size() >= 2 && ev::isObject(a[1])) {
+    if (ev::isObject(optsP.get())) {
         std::string err;
-        if (!parseDeviceOpt(a[1], dev, err))
+        if (!parseDeviceOpt(optsP.get(), dev, err))
             return ev::throwTypeError(err);
     }
 
+    const Value loadArgs[2] = { ev::undefined(), optsP.get() };
     struct Built { std::unique_ptr<brolm::nllb::Translator> tr; };
-    return runLoad<Built>(a, 1, "loadNllb",
+    return runLoad<Built>(std::span<const Value>(loadArgs, 2), 1, "loadNllb",
         [dir, dev](Built& b) {
             brotensor::DeviceScope scope(dev);
             b.tr = std::make_unique<brolm::nllb::Translator>(brolm::nllb::Translator::load(dir));
@@ -672,18 +674,17 @@ Value js_loadT5(Value, std::span<const Value> a) {
     if (a.empty() || !ev::isObject(a[0]))
         return ev::throwTypeError("loadT5(opts): opts object required");
 
-    // a[0] is a rooted argument slot: current across every read below.
-    const Value& opts = a[0];
+    ev::Persistent optsP(a[0]);
     std::string tokPath;
-    if (!propString(opts, "tokenizerPath", tokPath))
+    if (!propString(optsP.get(), "tokenizerPath", tokPath))
         return ev::throwTypeError("loadT5: opts.tokenizerPath (tokenizer.json) required");
     tokPath = resolvePath(tokPath);
 
     std::string gguf, weights;
-    if (propString(opts, "ggufPath", gguf)) gguf = resolvePath(gguf);
-    if (propString(opts, "weightsPath", weights)) weights = resolvePath(weights);
+    if (propString(optsP.get(), "ggufPath", gguf)) gguf = resolvePath(gguf);
+    if (propString(optsP.get(), "weightsPath", weights)) weights = resolvePath(weights);
 
-    std::vector<std::string> shards = readStringArray(ev::getProperty(opts, "shards"));
+    std::vector<std::string> shards = readStringArray(ev::getProperty(optsP.get(), "shards"));
     for (auto& s : shards) s = resolvePath(s);
 
     if (gguf.empty() && weights.empty() && shards.empty())
@@ -692,35 +693,35 @@ Value js_loadT5(Value, std::span<const Value> a) {
     if (PathRefusal r = checkReadAccess(shards)) return throwRefusal(r);
 
     std::string prefix = "";
-    propString(opts, "prefix", prefix);
+    propString(optsP.get(), "prefix", prefix);
 
     int maxLength = 512;
     double d = 0;
-    if (propNumber(opts, "maxLength", d)) maxLength = static_cast<int>(d);
+    if (propNumber(optsP.get(), "maxLength", d)) maxLength = clampDoubleToInt(d, -1, 1 << 20);
     if (maxLength <= 0)
         return ev::throwTypeError("loadT5: opts.maxLength must be > 0");
     // INT8 (W8A16) attention/FFN weights; honoured on a GPU backend.
     bool quantize = false;
-    propBool(opts, "quantizeWeights", quantize);
+    propBool(optsP.get(), "quantizeWeights", quantize);
 
     // Architecture overrides for safetensors/shard loads (a GGUF carries its own).
     brolm::t5::T5Config cfgOverride;
     {
-        ev::Persistent cv(ev::getProperty(opts, "config"));
+        ev::Persistent cv(ev::getProperty(optsP.get(), "config"));
         if (ev::isObject(cv.get())) {
-            if (propNumber(cv.get(), "vocabSize", d)) cfgOverride.vocab_size = static_cast<int>(d);
-            if (propNumber(cv.get(), "dModel", d))    cfgOverride.d_model = static_cast<int>(d);
-            if (propNumber(cv.get(), "dFf", d))       cfgOverride.d_ff = static_cast<int>(d);
-            if (propNumber(cv.get(), "dKv", d))       cfgOverride.d_kv = static_cast<int>(d);
-            if (propNumber(cv.get(), "numHeads", d))  cfgOverride.num_heads = static_cast<int>(d);
-            if (propNumber(cv.get(), "numLayers", d)) cfgOverride.num_layers = static_cast<int>(d);
+            if (propNumber(cv.get(), "vocabSize", d)) cfgOverride.vocab_size = clampDoubleToInt(d, 1, 10'000'000);
+            if (propNumber(cv.get(), "dModel", d))    cfgOverride.d_model = clampDoubleToInt(d, 1, 65536);
+            if (propNumber(cv.get(), "dFf", d))       cfgOverride.d_ff = clampDoubleToInt(d, 1, 262144);
+            if (propNumber(cv.get(), "dKv", d))       cfgOverride.d_kv = clampDoubleToInt(d, 1, 65536);
+            if (propNumber(cv.get(), "numHeads", d))  cfgOverride.num_heads = clampDoubleToInt(d, 1, 512);
+            if (propNumber(cv.get(), "numLayers", d)) cfgOverride.num_layers = clampDoubleToInt(d, 1, 512);
         }
     }
 
     brotensor::init();
     brotensor::Device dev = autoDevice();
     std::string err;
-    if (!parseDeviceOpt(opts, dev, err))
+    if (!parseDeviceOpt(optsP.get(), dev, err))
         return ev::throwTypeError(err);
 
     return callLmOp("loadT5: ", [&]() -> Value {

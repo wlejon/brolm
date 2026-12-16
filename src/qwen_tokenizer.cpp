@@ -5,6 +5,7 @@
 #include "brolm/detail/unicode.h"
 #include "brotensor/gguf.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -413,9 +414,15 @@ Tokenizer Tokenizer::from_tokenizer_json(
     }
     const auto& vocab_members = vocab->as_object();
     t.vocab_.reserve(vocab_members.size());
+    constexpr double kMaxVocabId = 10'000'000.0;
     for (const auto& [tok, idv] : vocab_members) {
         if (!idv.is_number()) continue;
-        t.vocab_.emplace(tok, static_cast<int32_t>(idv.as_number()));
+        const double d = idv.as_number();
+        if (!std::isfinite(d) || d < 0.0 || d > kMaxVocabId) {
+            throw std::runtime_error(
+                "qwen::Tokenizer::from_tokenizer_json: vocab id out of range");
+        }
+        t.vocab_.emplace(tok, static_cast<int32_t>(d));
     }
 
     // model.merges: array of "a b" strings, or ["a","b"] pairs (newer HF).
@@ -469,7 +476,12 @@ Tokenizer Tokenizer::from_tokenizer_json(
                 continue;
             }
             const std::string& s = content->as_string();
-            const int32_t id = static_cast<int32_t>(idv->as_number());
+            const double d = idv->as_number();
+            if (!std::isfinite(d) || d < 0.0 || d > kMaxVocabId) {
+                throw std::runtime_error(
+                    "qwen::Tokenizer::from_tokenizer_json: added_tokens id out of range");
+            }
+            const int32_t id = static_cast<int32_t>(d);
             t.vocab_[s] = id;
             t.specials_.add(s, id);
         }

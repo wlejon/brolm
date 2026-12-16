@@ -43,12 +43,14 @@ void unpack_row_to_f32(const uint8_t* raw, bt::Dtype dt, int row, int cols, std:
     const std::size_t off = static_cast<std::size_t>(row) * static_cast<std::size_t>(cols);
     if (dt == bt::Dtype::FP32) {
         std::memcpy(out.data(), raw + off * 4, static_cast<std::size_t>(cols) * 4);
-    } else if (dt == bt::Dtype::FP16) {
-        const auto* s = reinterpret_cast<const uint16_t*>(raw) + off;
-        for (int i = 0; i < cols; ++i) out[static_cast<std::size_t>(i)] = bt::fp16_bits_to_fp32(s[i]);
-    } else {
-        const auto* s = reinterpret_cast<const uint16_t*>(raw) + off;
-        for (int i = 0; i < cols; ++i) out[static_cast<std::size_t>(i)] = bt::bf16_bits_to_fp32(s[i]);
+    } else if (dt == bt::Dtype::FP16 || dt == bt::Dtype::BF16) {
+        const uint8_t* s = raw + off * sizeof(uint16_t);
+        const bool is_fp16 = (dt == bt::Dtype::FP16);
+        for (int i = 0; i < cols; ++i) {
+            uint16_t bits = 0;
+            std::memcpy(&bits, s + static_cast<std::size_t>(i) * sizeof(uint16_t), sizeof(uint16_t));
+            out[static_cast<std::size_t>(i)] = is_fp16 ? bt::fp16_bits_to_fp32(bits) : bt::bf16_bits_to_fp32(bits);
+        }
     }
 }
 

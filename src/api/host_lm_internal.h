@@ -382,9 +382,18 @@ inline bool propBool(Value obj, std::string_view key, bool& out) {
     return true;
 }
 
+inline int clampDoubleToInt(double d, int lo, int hi) {
+    if (!std::isfinite(d)) return lo;
+    if (d <= static_cast<double>(lo)) return lo;
+    if (d >= static_cast<double>(hi)) return hi;
+    return static_cast<int>(d);
+}
+
 inline bool propFloat(Value obj, std::string_view camel, std::string_view snake, float& out) {
+    if (!ev::isObject(obj)) return false;
+    ev::Persistent p(obj);
     double d = 0;
-    if (propNumber(obj, camel, d) || propNumber(obj, snake, d)) {
+    if (propNumber(p.get(), camel, d) || propNumber(p.get(), snake, d)) {
         out = static_cast<float>(d);
         return true;
     }
@@ -397,9 +406,11 @@ inline std::vector<std::string> readStringArray(Value arr) {
     if (!ev::isObject(arr)) return out;
     ev::Persistent a(arr);
     double len = 0;
-    if (!propNumber(a.get(), "length", len)) return out;
+    if (!propNumber(a.get(), "length", len) || len <= 0.0) return out;
+    constexpr double kMaxArrayLen = 1048576.0;
+    if (len > kMaxArrayLen) len = kMaxArrayLen;
     const uint32_t n = static_cast<uint32_t>(len);
-    out.reserve(n);
+    out.reserve(std::min<uint32_t>(n, 4096u));
     for (uint32_t i = 0; i < n; ++i) {
         Value e = ev::getElement(a.get(), i);
         if (ev::isString(e)) out.push_back(ev::toUtf8(e));
@@ -416,18 +427,27 @@ inline brolm::qwen::GenerateOptions parseGenerateOptions(Value v) {
     if (!ev::isObject(v)) return o;
     ev::Persistent opts(v);
     double d = 0;
-    if (propNumber(opts.get(), "maxNewTokens", d)) o.max_new_tokens = static_cast<int>(d);
+    if (propNumber(opts.get(), "maxNewTokens", d)) o.max_new_tokens = clampDoubleToInt(d, -1, 1 << 24);
     bool b = false;
     if (propBool(opts.get(), "stopOnEos", b)) o.stop_on_eos = b;
 
     ev::Persistent s(ev::getProperty(opts.get(), "sampling"));
     if (ev::isObject(s.get())) {
         if (propNumber(s.get(), "temperature", d)) o.sampling.temperature = static_cast<float>(d);
-        if (propNumber(s.get(), "topK", d)) o.sampling.top_k = static_cast<int>(d);
+        if (propNumber(s.get(), "topK", d)) o.sampling.top_k = clampDoubleToInt(d, 0, 1 << 24);
         if (propNumber(s.get(), "topP", d)) o.sampling.top_p = static_cast<float>(d);
         Value seed = ev::getProperty(s.get(), "seed");
-        if (ev::isNumber(seed)) o.sampling.seed = static_cast<uint64_t>(ev::toDouble(seed));
-        else if (ev::isBigInt(seed)) o.sampling.seed = ev::toUint64(seed);
+        if (ev::isNumber(seed)) {
+            const double sd = ev::toDouble(seed);
+            constexpr double kMaxU64 = 18446744073709551616.0;
+            constexpr double kMinI64 = -9223372036854775808.0;
+            if (std::isfinite(sd)) {
+                if (sd >= 0.0 && sd < kMaxU64) o.sampling.seed = static_cast<uint64_t>(sd);
+                else if (sd < 0.0 && sd >= kMinI64) o.sampling.seed = static_cast<uint64_t>(static_cast<int64_t>(sd));
+            }
+        } else if (ev::isBigInt(seed)) {
+            o.sampling.seed = ev::toUint64(seed);
+        }
     }
 
     // The penalty knobs are read from opts.sampling first, then from opts.
@@ -444,10 +464,10 @@ inline brolm::qwen::GenerateOptions parseGenerateOptions(Value v) {
     float f = 0;
     if (propFloat(s.get(), "penaltyLastN", "penalty_last_n", f) ||
         propFloat(opts.get(), "penaltyLastN", "penalty_last_n", f))
-        o.sampling.penalty_last_n = static_cast<int>(f);
+        o.sampling.penalty_last_n = clampDoubleToInt(f, 0, 1 << 24);
     if (propFloat(s.get(), "dryAllowedLength", "dry_allowed_length", f) ||
         propFloat(opts.get(), "dryAllowedLength", "dry_allowed_length", f))
-        o.sampling.dry_allowed_length = static_cast<int>(f);
+        o.sampling.dry_allowed_length = clampDoubleToInt(f, 0, 1 << 20);
 
     // opts.grammar: a bro.lm.Grammar. The caller keeps the grammar object
     // alive for the call (a sync call holds it in args; bro.lm.generate roots
@@ -737,8 +757,9 @@ Value runLoad(std::span<const Value> a, size_t optsIdx, const char* what,
               std::function<void(Built&)> build, std::function<Value(Built&)> wrap) {
     ev::Persistent onReady, onError;
     if (a.size() > optsIdx && ev::isObject(a[optsIdx])) {
-        onReady.set(ev::getProperty(a[optsIdx], "onReady"));
-        onError.set(ev::getProperty(a[optsIdx], "onError"));
+        ev::Persistent optsP(a[optsIdx]);
+        onReady.set(ev::getProperty(optsP.get(), "onReady"));
+        onError.set(ev::getProperty(optsP.get(), "onError"));
     }
     if (!ev::isFunction(onReady.get())) {
         return callLmOp(std::string(what) + ": ", [&]() -> Value {

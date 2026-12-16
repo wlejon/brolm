@@ -2,6 +2,7 @@
 
 #include "brotensor/json.h"
 
+#include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <sstream>
@@ -68,8 +69,17 @@ Tokenizer Tokenizer::load(const std::string& tokenizer_json_path) {
     const auto& members = vocab->as_object();
     if (members.empty())
         throw std::runtime_error("gemma::Tokenizer: empty vocab");
+    constexpr double kMaxVocabId = 10'000'000.0;
+    auto parse_id = [&](const json::Value& v, const char* what) -> int32_t {
+        if (!v.is_number())
+            throw std::runtime_error(std::string("gemma::Tokenizer: non-numeric ") + what);
+        const double d = v.as_number();
+        if (!std::isfinite(d) || d < 0.0 || d > kMaxVocabId)
+            throw std::runtime_error(std::string("gemma::Tokenizer: out-of-range ") + what);
+        return static_cast<int32_t>(d);
+    };
     for (const auto& m : members) {
-        const int32_t id = static_cast<int32_t>(m.second.as_number());
+        const int32_t id = parse_id(m.second, "vocab id");
         t.model_.add(m.first, id);
         note_special(m.first, id);
     }
@@ -80,7 +90,7 @@ Tokenizer Tokenizer::load(const std::string& tokenizer_json_path) {
         std::string left, right;
         if (mg[i].is_array()) {
             const auto& pr = mg[i].as_array();
-            if (pr.size() < 2) continue;
+            if (pr.size() < 2 || !pr[0].is_string() || !pr[1].is_string()) continue;
             left = pr[0].as_string();
             right = pr[1].as_string();
         } else if (mg[i].is_string()) {
@@ -106,9 +116,9 @@ Tokenizer Tokenizer::load(const std::string& tokenizer_json_path) {
             if (!e.is_object()) continue;
             const json::Value* cv = e.find("content");
             const json::Value* iv = e.find("id");
-            if (!cv || !cv->is_string() || !iv) continue;
+            if (!cv || !cv->is_string() || !iv || !iv->is_number()) continue;
             const std::string content = cv->as_string();
-            const int32_t id = static_cast<int32_t>(iv->as_number());
+            const int32_t id = parse_id(*iv, "added_token id");
             t.specials_.add(content, id);
             if (!t.model_.has(content)) t.model_.add_decode_only(content, id);
             note_special(content, id);

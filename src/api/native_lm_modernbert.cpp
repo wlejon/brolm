@@ -70,20 +70,22 @@ bool readEncodeArgs(HostModernBert& w, const char* what, std::span<const Value> 
         err = std::string(what) + "(text, opts?): text string or id array required";
         return false;
     }
+    ev::Persistent arg0P(a[0]);
     int maxLen = w.maxLength;
     bool addSpecial = true;
     if (a.size() >= 2 && ev::isObject(a[1])) {
+        ev::Persistent optsP(a[1]);
         double d = 0;
-        if (propNumber(a[1], "maxLength", d)) {
+        if (propNumber(optsP.get(), "maxLength", d)) {
             if (!(d >= 1) || d > w.maxLength) {
                 err = std::string(what) + ": opts.maxLength must be in [1, " + std::to_string(w.maxLength) + "]";
                 return false;
             }
             maxLen = static_cast<int>(d);
         }
-        propBool(a[1], "addSpecialTokens", addSpecial);
+        propBool(optsP.get(), "addSpecialTokens", addSpecial);
         std::string pooling;
-        if (propString(a[1], "pooling", pooling)) {
+        if (propString(optsP.get(), "pooling", pooling)) {
             if (pooling != "none" && pooling != "cls" && pooling != "mean") {
                 err = std::string(what) + ": opts.pooling must be 'none', 'cls' or 'mean'";
                 return false;
@@ -91,10 +93,10 @@ bool readEncodeArgs(HostModernBert& w, const char* what, std::span<const Value> 
             out.pooling = pooling;
         }
     }
-    if (ev::isString(a[0])) {
-        out.ids = wrapSpecial(*w.tok, w.tok->encode(ev::toUtf8(a[0])), maxLen, addSpecial);
-    } else if (ev::isObject(a[0])) {
-        out.ids = readInt32Array(a[0]);
+    if (ev::isString(arg0P.get())) {
+        out.ids = wrapSpecial(*w.tok, w.tok->encode(ev::toUtf8(arg0P.get())), maxLen, addSpecial);
+    } else if (ev::isObject(arg0P.get())) {
+        out.ids = readInt32Array(arg0P.get());
         if (static_cast<int>(out.ids.size()) > maxLen) {
             err = std::string(what) + ": " + std::to_string(out.ids.size()) + " ids exceed maxLength " +
                   std::to_string(maxLen);
@@ -231,16 +233,17 @@ Value js_loadModernBert(Value, std::span<const Value> a) {
     brotensor::init();
     brotensor::Device dev = autoDevice();
     if (a.size() >= 2 && ev::isObject(a[1])) {
+        ev::Persistent optsP(a[1]);
         std::string err;
-        if (!parseDeviceOpt(a[1], dev, err)) return ev::throwTypeError("loadModernBert: " + err);
-        if (propString(a[1], "configPath", configPath)) configPath = resolvePath(configPath);
-        if (propString(a[1], "tokenizerPath", tokPath)) tokPath = resolvePath(tokPath);
-        if (propString(a[1], "weightsPath", weightsPath)) weightsPath = resolvePath(weightsPath);
-        havePrefix = propString(a[1], "prefix", prefix);
+        if (!parseDeviceOpt(optsP.get(), dev, err)) return ev::throwTypeError("loadModernBert: " + err);
+        if (propString(optsP.get(), "configPath", configPath)) configPath = resolvePath(configPath);
+        if (propString(optsP.get(), "tokenizerPath", tokPath)) tokPath = resolvePath(tokPath);
+        if (propString(optsP.get(), "weightsPath", weightsPath)) weightsPath = resolvePath(weightsPath);
+        havePrefix = propString(optsP.get(), "prefix", prefix);
         double d = 0;
-        if (propNumber(a[1], "maxLength", d)) {
+        if (propNumber(optsP.get(), "maxLength", d)) {
             if (!(d >= 2)) return ev::throwRangeError("loadModernBert: opts.maxLength must be >= 2");
-            maxLength = static_cast<int>(d);
+            maxLength = clampDoubleToInt(d, 2, 1 << 20);
         }
     }
     if (PathRefusal r = checkReadAccess({dir.string(), configPath, tokPath, weightsPath})) return throwRefusal(r);

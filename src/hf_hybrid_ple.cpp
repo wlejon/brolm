@@ -47,8 +47,12 @@ void Hybrid::ngram_rows(const HyNgram& ng, const std::vector<int32_t>& hist, int
                 if (ng.f32) {
                     std::memcpy(dst, ng.shard[si] + row * hd * 4, static_cast<std::size_t>(hd) * 4);
                 } else {
-                    const auto* src = reinterpret_cast<const uint16_t*>(ng.shard[si]) + row * hd;
-                    for (int d = 0; d < hd; ++d) dst[d] = bt::bf16_bits_to_fp32(src[d]);
+                    const uint8_t* src = ng.shard[si] + static_cast<std::size_t>(row) * hd * sizeof(uint16_t);
+                    for (int d = 0; d < hd; ++d) {
+                        uint16_t bits = 0;
+                        std::memcpy(&bits, src + static_cast<std::size_t>(d) * sizeof(uint16_t), sizeof(uint16_t));
+                        dst[d] = bt::bf16_bits_to_fp32(bits);
+                    }
                 }
             }
         }
@@ -66,11 +70,13 @@ void Hybrid::copy_embeds_f32(const int32_t* ids, int L, float* out) const {
         if (ev.dtype == st::Dtype::F32) {
             std::memcpy(dst, ev.data + off * 4, static_cast<std::size_t>(H) * 4);
         } else {
-            const auto* src = reinterpret_cast<const uint16_t*>(ev.data) + off;
-            if (ev.dtype == st::Dtype::BF16)
-                for (int d = 0; d < H; ++d) dst[d] = bt::bf16_bits_to_fp32(src[d]);
-            else
-                for (int d = 0; d < H; ++d) dst[d] = bt::fp16_bits_to_fp32(src[d]);
+            const uint8_t* src = ev.data + off * sizeof(uint16_t);
+            const bool is_bf16 = (ev.dtype == st::Dtype::BF16);
+            for (int d = 0; d < H; ++d) {
+                uint16_t bits = 0;
+                std::memcpy(&bits, src + static_cast<std::size_t>(d) * sizeof(uint16_t), sizeof(uint16_t));
+                dst[d] = is_bf16 ? bt::bf16_bits_to_fp32(bits) : bt::fp16_bits_to_fp32(bits);
+            }
         }
     }
 }
@@ -96,11 +102,13 @@ void Hybrid::host_rows(HyState& s, const int32_t* ids, int L, std::vector<float>
         if (ev.dtype == st::Dtype::F32) {
             std::memcpy(dst, ev.data + off * 4, static_cast<std::size_t>(H) * 4);
         } else {
-            const auto* src = reinterpret_cast<const uint16_t*>(ev.data) + off;
-            if (ev.dtype == st::Dtype::BF16)
-                for (int d = 0; d < H; ++d) dst[d] = bt::bf16_bits_to_fp32(src[d]);
-            else
-                for (int d = 0; d < H; ++d) dst[d] = bt::fp16_bits_to_fp32(src[d]);
+            const uint8_t* src = ev.data + off * sizeof(uint16_t);
+            const bool is_bf16 = (ev.dtype == st::Dtype::BF16);
+            for (int d = 0; d < H; ++d) {
+                uint16_t bits = 0;
+                std::memcpy(&bits, src + static_cast<std::size_t>(d) * sizeof(uint16_t), sizeof(uint16_t));
+                dst[d] = is_bf16 ? bt::bf16_bits_to_fp32(bits) : bt::fp16_bits_to_fp32(bits);
+            }
         }
     }
     if (ple.empty()) return;

@@ -55,11 +55,16 @@ static Value vlmGenerate(const VlmOps<HostT, ImageInput>& ops, const char* what,
     if (!w || !w->vlm) return ev::throwTypeError(std::string(what) + ": not a " + ops.className);
     if (a.empty()) return ev::throwTypeError(std::string(what) + "(prompt, opts?): prompt required");
 
+    // Root arguments up front before any GC-allocating read (readInt32Array / getProperty).
+    ev::Persistent arg0P(a[0]);
+    ev::Persistent arg1P(a.size() >= 2 ? a[1] : ev::undefined());
+    ev::Persistent arg2P(a.size() >= 3 ? a[2] : ev::undefined());
+
     std::string prompt;
-    if (ev::isString(a[0])) {
-        prompt = ev::toUtf8(a[0]);
-    } else if (stream && ev::isObject(a[0])) {
-        std::vector<int32_t> ids = readInt32Array(a[0]);
+    if (ev::isString(arg0P.get())) {
+        prompt = ev::toUtf8(arg0P.get());
+    } else if (stream && ev::isObject(arg0P.get())) {
+        std::vector<int32_t> ids = readInt32Array(arg0P.get());
         if (ids.empty()) return ev::throwTypeError(std::string(what) + ": promptIds must be non-empty");
         prompt = w->vlm->tokenizer().decode(ids);
     } else {
@@ -71,20 +76,22 @@ static Value vlmGenerate(const VlmOps<HostT, ImageInput>& ops, const char* what,
     brolm::qwen::GenerateOptions opts;
     std::vector<VlmImage> images;
     ev::Persistent tokenCb;
-    size_t optsIdx = SIZE_MAX;
-    if (a.size() >= 3 && ev::isFunction(a[2])) {
-        tokenCb.set(a[2]);
-        if (ev::isObject(a[1])) optsIdx = 1;
-    } else if (a.size() >= 2 && ev::isFunction(a[1])) {
-        tokenCb.set(a[1]);
-    } else if (a.size() >= 2 && ev::isObject(a[1])) {
-        optsIdx = 1;
-        tokenCb.set(ev::getProperty(a[1], "onToken"));
+    ev::Persistent optsP;
+    bool hasOpts = false;
+    if (a.size() >= 3 && ev::isFunction(arg2P.get())) {
+        tokenCb.set(arg2P.get());
+        if (ev::isObject(arg1P.get())) { optsP.set(arg1P.get()); hasOpts = true; }
+    } else if (a.size() >= 2 && ev::isFunction(arg1P.get())) {
+        tokenCb.set(arg1P.get());
+    } else if (a.size() >= 2 && ev::isObject(arg1P.get())) {
+        optsP.set(arg1P.get());
+        hasOpts = true;
+        tokenCb.set(ev::getProperty(optsP.get(), "onToken"));
     }
-    if (optsIdx != SIZE_MAX) {
-        opts = parseGenerateOptions(a[optsIdx]);
+    if (hasOpts) {
+        opts = parseGenerateOptions(optsP.get());
         std::string imgErr;
-        if (!readVlmImages(a[optsIdx], images, imgErr))
+        if (!readVlmImages(optsP.get(), images, imgErr))
             return ev::throwTypeError(imgErr);
     }
     if (stream && !ev::isFunction(tokenCb.get()))
@@ -220,21 +227,23 @@ static Value loadVlm(std::span<const Value> a, const char* what,
     const std::string dir = resolvePath(ev::toUtf8(a[0]));
     if (PathRefusal r = checkReadAccess({dir})) return throwRefusal(r);
 
+    ev::Persistent optsP(a.size() >= 2 ? a[1] : ev::undefined());
     brotensor::init();
     brotensor::Device dev = autoDevice();
     int maxSeqLen = 4096;
-    if (a.size() >= 2 && ev::isObject(a[1])) {
+    if (ev::isObject(optsP.get())) {
         std::string err;
-        if (!parseDeviceOpt(a[1], dev, err))
+        if (!parseDeviceOpt(optsP.get(), dev, err))
             return ev::throwTypeError(err);
         double d = 0;
-        if (propNumber(a[1], "maxSeqLen", d)) maxSeqLen = static_cast<int>(d);
+        if (propNumber(optsP.get(), "maxSeqLen", d)) maxSeqLen = clampDoubleToInt(d, -1, 1 << 24);
     }
     if (maxSeqLen <= 0)
         return ev::throwTypeError(std::string(what) + ": opts.maxSeqLen must be > 0");
 
+    const Value loadArgs[2] = { ev::undefined(), optsP.get() };
     struct Built { std::unique_ptr<VLM> vlm; };
-    return runLoad<Built>(a, 1, what,
+    return runLoad<Built>(std::span<const Value>(loadArgs, 2), 1, what,
         [dir, dev, maxSeqLen](Built& b) {
             VLMConfig vcfg;
             vcfg.max_seq_len = maxSeqLen;

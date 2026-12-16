@@ -170,7 +170,7 @@ std::vector<float> compute_sampling_probs(const float* logits, int vocab,
         effective_logits = work_logits_buf.data();
     }
 
-    if (p.temperature <= 0.0f || p.top_k == 1) {
+    if (!std::isfinite(p.temperature) || p.temperature <= 0.0f || p.top_k == 1) {
         out[static_cast<std::size_t>(argmax(effective_logits, vocab))] = 1.0f;
         return out;
     }
@@ -190,10 +190,12 @@ std::vector<float> compute_sampling_probs(const float* logits, int vocab,
     std::vector<float> probs(static_cast<std::size_t>(vocab), 0.0f);
     double sum = 0.0;
     for (int i = 0; i < vocab; ++i) {
-        if (effective_logits[i] > -1e30f) {
+        if (std::isfinite(effective_logits[i]) && effective_logits[i] > -1e30f) {
             float e = std::exp(effective_logits[i] * inv_t - max_logit);
-            probs[static_cast<std::size_t>(i)] = e;
-            sum += e;
+            if (std::isfinite(e)) {
+                probs[static_cast<std::size_t>(i)] = e;
+                sum += e;
+            }
         }
     }
     if (sum <= 0.0) {
@@ -217,6 +219,9 @@ std::vector<float> compute_sampling_probs(const float* logits, int vocab,
     auto cmp = [&](int a, int b) {
         const float pa = probs[static_cast<std::size_t>(a)];
         const float pb = probs[static_cast<std::size_t>(b)];
+        const bool na = std::isnan(pa), nb = std::isnan(pb);
+        if (na != nb) return !na;
+        if (na) return a < b;
         return pa != pb ? pa > pb : a < b;
     };
     std::size_t keep = order.size();
@@ -272,7 +277,7 @@ int sample_token(const float* logits, int vocab, const SamplingParams& p,
     }
 
     // Greedy: argmax of effective logits
-    if (p.temperature <= 0.0f || p.top_k == 1) {
+    if (!std::isfinite(p.temperature) || p.temperature <= 0.0f || p.top_k == 1) {
         return argmax(effective_logits, vocab);
     }
 
@@ -293,10 +298,12 @@ int sample_token(const float* logits, int vocab, const SamplingParams& p,
     std::vector<float> probs(static_cast<std::size_t>(vocab), 0.0f);
     double sum = 0.0;
     for (int i = 0; i < vocab; ++i) {
-        if (effective_logits[i] > -1e30f) {
+        if (std::isfinite(effective_logits[i]) && effective_logits[i] > -1e30f) {
             float e = std::exp(effective_logits[i] * inv_t - max_logit);
-            probs[static_cast<std::size_t>(i)] = e;
-            sum += e;
+            if (std::isfinite(e)) {
+                probs[static_cast<std::size_t>(i)] = e;
+                sum += e;
+            }
         }
     }
 
@@ -328,6 +335,9 @@ int sample_token(const float* logits, int vocab, const SamplingParams& p,
     auto cmp = [&](int a, int b) {
         const float pa = probs[static_cast<std::size_t>(a)];
         const float pb = probs[static_cast<std::size_t>(b)];
+        const bool na = std::isnan(pa), nb = std::isnan(pb);
+        if (na != nb) return !na;
+        if (na) return a < b;
         return pa != pb ? pa > pb : a < b;
     };
 

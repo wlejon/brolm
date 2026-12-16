@@ -336,9 +336,9 @@ Value js_loadTokenizer(Value, std::span<const Value> a) {
             return makeQwenTokenizerValue(std::move(tok));
         }
 
-        // a[0] is a rooted argument slot, current across each read.
+        ev::Persistent optsP(a[0]);
         std::string vocab, merges, tokJson;
-        if (propString(a[0], "vocabPath", vocab) && propString(a[0], "mergesPath", merges)) {
+        if (propString(optsP.get(), "vocabPath", vocab) && propString(optsP.get(), "mergesPath", merges)) {
             vocab = resolvePath(vocab);
             merges = resolvePath(merges);
             if (PathRefusal r = checkReadAccess({vocab, merges})) return throwRefusal(r);
@@ -347,7 +347,7 @@ Value js_loadTokenizer(Value, std::span<const Value> a) {
             return makeQwenTokenizerValue(std::move(tok));
         }
 
-        if (propString(a[0], "tokenizerPath", tokJson)) {
+        if (propString(optsP.get(), "tokenizerPath", tokJson)) {
             tokJson = resolvePath(tokJson);
             if (PathRefusal r = checkReadAccess({tokJson})) return throwRefusal(r);
             auto tok = std::make_unique<brolm::qwen::Tokenizer>(

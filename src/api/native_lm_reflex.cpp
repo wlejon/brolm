@@ -105,15 +105,17 @@ static void decorateReflexModel(ObjectBuilder& b) {
         auto* w = hostReflexOf(self);
         if (!w || !w->model) return ev::throwTypeError("LMReflexModel.generate: not an LMReflexModel");
         if (a.empty()) return ev::throwTypeError("LMReflexModel.generate(promptIds, opts?): promptIds required");
-        std::vector<int32_t> prompt = readInt32Array(a[0]);
+        ev::Persistent arg0P(a[0]);
+        ev::Persistent optsP(a.size() >= 2 ? a[1] : ev::undefined());
+        std::vector<int32_t> prompt = readInt32Array(arg0P.get());
         if (prompt.empty()) return ev::throwTypeError("LMReflexModel.generate: promptIds must be non-empty");
 
         brolm::detail::GenerateOptions opts;
         int eos_id = w->defaultEos;
-        if (a.size() >= 2 && ev::isObject(a[1])) {
-            opts = parseGenerateOptions(a[1]);
+        if (ev::isObject(optsP.get())) {
+            opts = parseGenerateOptions(optsP.get());
             double d = 0;
-            if (propNumber(a[1], "eosId", d)) eos_id = static_cast<int>(d);
+            if (propNumber(optsP.get(), "eosId", d)) eos_id = clampDoubleToInt(d, -1, 10'000'000);
         }
         return callLmOp("LMReflexModel.generate: ", [&]() -> Value {
             brotensor::DeviceScope scope(w->device);
@@ -146,16 +148,18 @@ static void decorateReflexModel(ObjectBuilder& b) {
         if (!w || !w->model) return ev::throwTypeError("LMReflexModel.scoreCandidates: not an LMReflexModel");
         if (a.size() < 2 || !ev::isObject(a[1]))
             return ev::throwTypeError("LMReflexModel.scoreCandidates(sharedPrefix, candidates, opts?)");
-        std::vector<int32_t> prefix;
-        if (ev::isString(a[0])) {
-            if (!w->tok) return ev::throwError("LMReflexModel.scoreCandidates: string prompt requires tokenizer");
-            prefix = w->tok->encode(ev::toUtf8(a[0]));
-        } else {
-            prefix = readInt32Array(a[0]);
-        }
+        ev::Persistent arg0P(a[0]);
         ev::Persistent sufArr(a[1]);
+        ev::Persistent optsArgP(a.size() >= 3 ? a[2] : ev::undefined());
+        std::vector<int32_t> prefix;
+        if (ev::isString(arg0P.get())) {
+            if (!w->tok) return ev::throwError("LMReflexModel.scoreCandidates: string prompt requires tokenizer");
+            prefix = w->tok->encode(ev::toUtf8(arg0P.get()));
+        } else {
+            prefix = readInt32Array(arg0P.get());
+        }
         double n_d = 0;
-        if (!propNumber(sufArr.get(), "length", n_d) || n_d <= 0)
+        if (!propNumber(sufArr.get(), "length", n_d) || n_d <= 0 || n_d > 65536.0)
             return ev::throwTypeError("LMReflexModel.scoreCandidates: non-empty candidates array required");
         const uint32_t N = static_cast<uint32_t>(n_d);
         std::vector<std::vector<int32_t>> suffixes;
@@ -171,7 +175,7 @@ static void decorateReflexModel(ObjectBuilder& b) {
         }
 
         auto resolveTok = [&](Value v, const char* fallback_str) -> int32_t {
-            if (ev::isNumber(v)) return static_cast<int32_t>(ev::toDouble(v));
+            if (ev::isNumber(v)) return clampDoubleToInt(ev::toDouble(v), -1, 10'000'000);
             std::string s = ev::isString(v) ? ev::toUtf8(v) : std::string(fallback_str);
             if (!w->tok) return -1;
             auto ids = w->tok->encode(s);
@@ -185,8 +189,8 @@ static void decorateReflexModel(ObjectBuilder& b) {
         bool hasMask = false;
         bool hasRollout = false;
 
-        if (a.size() >= 3 && ev::isObject(a[2])) {
-            ev::Persistent opts(a[2]);
+        if (ev::isObject(optsArgP.get())) {
+            ev::Persistent& opts = optsArgP;
             ev::Persistent pv(ev::getProperty(opts.get(), "posToken"));
             if (!ev::isUndefined(pv.get()) && !ev::isNull(pv.get())) posTok = resolveTok(pv.get(), " yes");
             ev::Persistent nv(ev::getProperty(opts.get(), "negToken"));
@@ -319,14 +323,15 @@ static void decorateReflexTrainer(ObjectBuilder& b) {
         if (a.empty() || !ev::isObject(a[0]))
             return ev::throwTypeError("LMReflexTrainer.trainStep(examples, opts?): examples array required");
         ev::Persistent arr(a[0]);
+        ev::Persistent optsP(a.size() >= 2 ? a[1] : ev::undefined());
         double n_d = 0;
-        if (!propNumber(arr.get(), "length", n_d) || n_d <= 0)
+        if (!propNumber(arr.get(), "length", n_d) || n_d <= 0 || n_d > 65536.0)
             return ev::throwTypeError("LMReflexTrainer.trainStep: non-empty examples array required");
 
         float lr_override = -1.0f;
-        if (a.size() >= 2 && ev::isObject(a[1])) {
+        if (ev::isObject(optsP.get())) {
             double d = 0;
-            if (propNumber(a[1], "lr", d)) lr_override = static_cast<float>(d);
+            if (propNumber(optsP.get(), "lr", d)) lr_override = static_cast<float>(d);
         }
 
         const uint32_t N = static_cast<uint32_t>(n_d);
@@ -427,9 +432,10 @@ Value js_loadReflex(Value, std::span<const Value> a) {
     brotensor::init();
     brotensor::Device dev = autoDevice();
     if (a.size() >= 2 && ev::isObject(a[1])) {
-        propString(a[1], "tokenizerPath", tokPath);
+        ev::Persistent optsP(a[1]);
+        propString(optsP.get(), "tokenizerPath", tokPath);
         std::string err;
-        if (!parseDeviceOpt(a[1], dev, err)) return ev::throwTypeError(err);
+        if (!parseDeviceOpt(optsP.get(), dev, err)) return ev::throwTypeError(err);
     }
     if (PathRefusal r = checkReadAccess({dir})) return throwRefusal(r);
     if (tokPath.empty()) {
@@ -470,13 +476,14 @@ Value js_loadReflexTrainer(Value, std::span<const Value> a) {
     brotensor::Device dev = autoDevice();
     brolm::hf::ReflexTrainConfig tcfg;
     if (a.size() >= 2 && ev::isObject(a[1])) {
-        propString(a[1], "tokenizerPath", tokPath);
+        ev::Persistent optsP(a[1]);
+        propString(optsP.get(), "tokenizerPath", tokPath);
         std::string err;
-        if (!parseDeviceOpt(a[1], dev, err)) return ev::throwTypeError(err);
+        if (!parseDeviceOpt(optsP.get(), dev, err)) return ev::throwTypeError(err);
         double d = 0;
-        if (propNumber(a[1], "lr", d)) tcfg.lr = static_cast<float>(d);
-        if (propNumber(a[1], "weightDecay", d)) tcfg.weight_decay = static_cast<float>(d);
-        if (propNumber(a[1], "labelSmoothing", d)) tcfg.label_smoothing = static_cast<float>(d);
+        if (propNumber(optsP.get(), "lr", d)) tcfg.lr = static_cast<float>(d);
+        if (propNumber(optsP.get(), "weightDecay", d)) tcfg.weight_decay = static_cast<float>(d);
+        if (propNumber(optsP.get(), "labelSmoothing", d)) tcfg.label_smoothing = static_cast<float>(d);
     }
     if (PathRefusal r = checkReadAccess({dir})) return throwRefusal(r);
     if (tokPath.empty()) {
@@ -524,17 +531,20 @@ Value js_initReflexCheckpoint(Value, std::span<const Value> a) {
     opts.config.vocab_size = 269;
 
     if (a.size() >= 2 && ev::isObject(a[1])) {
+        ev::Persistent optsP(a[1]);
         double d = 0;
         bool b = false;
-        if (propNumber(a[1], "hidden", d) && d >= 16) opts.config.hidden = static_cast<int>(d);
-        if (propNumber(a[1], "intermediate", d) && d >= 16) opts.config.intermediate = static_cast<int>(d);
-        if (propNumber(a[1], "layers", d) && d >= 1) opts.config.layers = static_cast<int>(d);
-        if (propNumber(a[1], "heads", d) && d >= 1) opts.config.heads = static_cast<int>(d);
-        if (propNumber(a[1], "pleBuckets", d) && d >= 2) opts.config.ple_buckets = static_cast<int>(d);
-        if (propNumber(a[1], "seed", d)) opts.seed = static_cast<uint64_t>(std::llround(d));
-        if (propBool(a[1], "withCopyHead", b)) opts.with_copy_head = b;
-        if (propBool(a[1], "withCopyNext", b)) opts.with_copy_next = b;
-        if (propNumber(a[1], "copyDim", d) && d >= 8) opts.copy_dim = static_cast<int>(d);
+        if (propNumber(optsP.get(), "hidden", d) && d >= 16) opts.config.hidden = clampDoubleToInt(d, 16, 65536);
+        if (propNumber(optsP.get(), "intermediate", d) && d >= 16) opts.config.intermediate = clampDoubleToInt(d, 16, 262144);
+        if (propNumber(optsP.get(), "layers", d) && d >= 1) opts.config.layers = clampDoubleToInt(d, 1, 512);
+        if (propNumber(optsP.get(), "heads", d) && d >= 1) opts.config.heads = clampDoubleToInt(d, 1, 512);
+        if (propNumber(optsP.get(), "pleBuckets", d) && d >= 2) opts.config.ple_buckets = clampDoubleToInt(d, 2, 1 << 20);
+        if (propNumber(optsP.get(), "seed", d) && std::isfinite(d) && d >= -9223372036854775808.0 && d < 9223372036854775808.0) {
+            opts.seed = static_cast<uint64_t>(std::llround(d));
+        }
+        if (propBool(optsP.get(), "withCopyHead", b)) opts.with_copy_head = b;
+        if (propBool(optsP.get(), "withCopyNext", b)) opts.with_copy_next = b;
+        if (propNumber(optsP.get(), "copyDim", d) && d >= 8) opts.copy_dim = clampDoubleToInt(d, 8, 65536);
     }
 
     std::string err;

@@ -135,9 +135,12 @@ std::vector<float> Loader::host_f32(const Entry& e) {
     if (v.dtype == st::Dtype::F32) {
         std::memcpy(h.data(), v.data, n * sizeof(float));
     } else if (v.dtype == st::Dtype::F16 || v.dtype == st::Dtype::BF16) {
-        const auto* s = reinterpret_cast<const uint16_t*>(v.data);
         const bool f16 = v.dtype == st::Dtype::F16;
-        for (std::size_t i = 0; i < n; ++i) h[i] = f16 ? bt::fp16_bits_to_fp32(s[i]) : bt::bf16_bits_to_fp32(s[i]);
+        for (std::size_t i = 0; i < n; ++i) {
+            uint16_t bits = 0;
+            std::memcpy(&bits, v.data + i * sizeof(uint16_t), sizeof(uint16_t));
+            h[i] = f16 ? bt::fp16_bits_to_fp32(bits) : bt::bf16_bits_to_fp32(bits);
+        }
     } else {
         fail("tensor '" + v.name + "' has an unsupported dtype");
     }
@@ -182,8 +185,11 @@ void Model::Impl::build(const HfConfig& cfg, const Tensors& t, const LoadOptions
             if (t.rope_freqs->dtype != bt::Dtype::FP32 || t.rope_freqs->numel != static_cast<int64_t>(inv_freq.size())) {
                 fail("GGUF rope_freqs must be head_dim / 2 FP32 values");
             }
-            const float* d = reinterpret_cast<const float*>(t.rope_freqs->data);
-            for (std::size_t i = 0; i < inv_freq.size(); ++i) inv_freq[i] /= d[i];
+            for (std::size_t i = 0; i < inv_freq.size(); ++i) {
+                float div = 1.0f;
+                std::memcpy(&div, t.rope_freqs->data + i * sizeof(float), sizeof(float));
+                inv_freq[i] /= div;
+            }
         }
     }
 

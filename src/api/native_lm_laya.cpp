@@ -485,22 +485,22 @@ bool readLoadArgs(std::span<const Value> a, const char* what, std::string& path,
         err = std::string(what) + ": path string required";
         return false;
     }
-    Value opts = ev::undefined();
+    ev::Persistent optsP;
     if (ev::isString(a[0])) {
         path = ev::toUtf8(a[0]);
-        if (a.size() > 1 && ev::isObject(a[1])) opts = a[1];
+        if (a.size() > 1 && ev::isObject(a[1])) optsP.set(a[1]);
     } else if (ev::isObject(a[0])) {
-        Value p = ev::getProperty(a[0], "modelPath");
-        if (!ev::isString(p)) p = ev::getProperty(a[0], "path");
+        optsP.set(a[0]);
+        Value p = ev::getProperty(optsP.get(), "modelPath");
+        if (!ev::isString(p)) p = ev::getProperty(optsP.get(), "path");
         if (ev::isString(p)) path = ev::toUtf8(p);
-        opts = a[0];
     }
     if (path.empty()) {
         err = std::string(what) + ": path string required";
         return false;
     }
-    if (ev::isObject(opts)) {
-        ev::Persistent o(opts);
+    if (ev::isObject(optsP.get())) {
+        ev::Persistent& o = optsP;
         double d = 0;
         if (numProp(o.get(), "maxBatchTokens", "max_batch_tokens", d)) so.max_batch_tokens = static_cast<int>(d);
         if (numProp(o.get(), "targetForwardMs", "target_forward_ms", d)) so.target_forward_ms = d;

@@ -27,11 +27,12 @@ void copy_f32(const Entry& e, int64_t off, int64_t n, float* out) {
         return;
     }
     if (v.dtype != st::Dtype::BF16 && v.dtype != st::Dtype::F16) fail("hybrid: tensor '" + v.name + "' is not F32/BF16/F16");
-    const auto* s = reinterpret_cast<const uint16_t*>(v.data) + off;
-    if (v.dtype == st::Dtype::BF16) {
-        for (int64_t i = 0; i < n; ++i) out[i] = bt::bf16_bits_to_fp32(s[i]);
-    } else {
-        for (int64_t i = 0; i < n; ++i) out[i] = bt::fp16_bits_to_fp32(s[i]);
+    const uint8_t* base = v.data + static_cast<std::size_t>(off) * sizeof(uint16_t);
+    const bool is_bf16 = (v.dtype == st::Dtype::BF16);
+    for (int64_t i = 0; i < n; ++i) {
+        uint16_t bits = 0;
+        std::memcpy(&bits, base + static_cast<std::size_t>(i) * sizeof(uint16_t), sizeof(uint16_t));
+        out[i] = is_bf16 ? bt::bf16_bits_to_fp32(bits) : bt::fp16_bits_to_fp32(bits);
     }
 }
 
