@@ -2,6 +2,7 @@
 
 #include "brolm/detail/byte_level_bpe.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <fstream>
 #include <sstream>
@@ -114,7 +115,9 @@ struct Reader {
     }
 
     // Skip any JSON value (object/array/string/number/true/false/null).
-    void skip_value() {
+    void skip_value(int depth = 0) {
+        constexpr int kMaxSkipDepth = 128;
+        if (depth > kMaxSkipDepth) fail("JSON nesting depth exceeded");
         char c = peek();
         if (c == '{') {
             ++p;
@@ -122,14 +125,14 @@ struct Reader {
             do {
                 parse_string();   // key
                 expect(':');
-                skip_value();
+                skip_value(depth + 1);
             } while (eat(','));
             expect('}');
         } else if (c == '[') {
             ++p;
             if (eat(']')) return;
             do {
-                skip_value();
+                skip_value(depth + 1);
             } while (eat(','));
             expect(']');
         } else if (c == '"') {
@@ -416,20 +419,31 @@ Tokenizer Tokenizer::load(const std::string& tekken_json_path) {
     ParsedTekken parsed = parse_tekken(text);
 
     Tokenizer t;
+    constexpr int kMaxSpecialTokens = 100000;
+    constexpr int kMaxVocabSize = 2000000;
+    if (parsed.num_special_tokens < 0 || parsed.num_special_tokens > kMaxSpecialTokens) {
+        throw std::runtime_error("tekken.json: num_special_tokens out of range");
+    }
+    if (parsed.vocab_size < 0 || parsed.vocab_size > kMaxVocabSize) {
+        throw std::runtime_error("tekken.json: vocab_size out of range");
+    }
     t.num_special_tokens_ =
         parsed.num_special_tokens > 0 ? parsed.num_special_tokens : 1000;
     // inner = number of regular tokens actually used.
     int inner = parsed.vocab_size > 0
                     ? parsed.vocab_size - t.num_special_tokens_
-                    : static_cast<int>(parsed.vocab.size());
+                    : static_cast<int>(std::min<std::size_t>(
+                          parsed.vocab.size(),
+                          static_cast<std::size_t>(kMaxVocabSize - t.num_special_tokens_)));
     if (inner < 0) inner = 0;
     t.vocab_size_ = parsed.vocab_size > 0
                         ? parsed.vocab_size
                         : t.num_special_tokens_ + inner;
 
     // Regular tokens: id = rank + num_special_tokens, capped at the inner size.
-    t.byte_to_id_.reserve(static_cast<std::size_t>(inner));
-    t.id_to_bytes_.reserve(static_cast<std::size_t>(inner));
+    const std::size_t reserveCount = std::min<std::size_t>(static_cast<std::size_t>(inner), parsed.vocab.size());
+    t.byte_to_id_.reserve(reserveCount);
+    t.id_to_bytes_.reserve(reserveCount);
     for (auto& e : parsed.vocab) {
         if (e.rank < 0 || e.rank >= inner) continue;
         const int32_t id = e.rank + t.num_special_tokens_;

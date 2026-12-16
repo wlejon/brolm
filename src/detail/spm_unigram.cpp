@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 
 namespace brolm::detail::spm {
 
@@ -38,7 +39,12 @@ std::string metaspace(std::string_view text) {
 }  // namespace
 
 void Unigram::ensure_id(int32_t id) {
-    if (id >= 0 && static_cast<std::size_t>(id) >= id_to_piece_.size())
+    constexpr int32_t kMaxTokenId = 4000000;
+    if (id < 0) return;
+    if (id > kMaxTokenId) {
+        throw std::runtime_error("spm_unigram: token id exceeds maximum (" + std::to_string(id) + ")");
+    }
+    if (static_cast<std::size_t>(id) >= id_to_piece_.size())
         id_to_piece_.resize(static_cast<std::size_t>(id) + 1);
 }
 
@@ -105,8 +111,8 @@ std::vector<int32_t> Unigram::tokenize(std::string_view text, int unk_id) const 
 
         // Unknown-char fallback: the single character s[i:i+charlen] always
         // gets a transition via the unk token, guaranteeing a complete path.
-        const std::size_t one_char_end = i + utf8_char_len(s, i);
-        if (one_char_end <= n) {
+        const std::size_t one_char_end = std::min(n, i + utf8_char_len(s, i));
+        if (one_char_end > i) {
             const std::string one = s.substr(i, one_char_end - i);
             if (vocab_.find(one) == vocab_.end()) {
                 const double cand = best_score[i] + unk_penalty;

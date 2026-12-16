@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 
 namespace brolm::detail::spm {
 
@@ -45,7 +46,12 @@ std::string metaspace(std::string_view text, bool add_prefix_space) {
 }  // namespace
 
 void Bpe::ensure_id(int32_t id) {
-    if (id >= 0 && static_cast<std::size_t>(id) >= id_to_piece_.size())
+    constexpr int32_t kMaxTokenId = 4000000;
+    if (id < 0) return;
+    if (id > kMaxTokenId) {
+        throw std::runtime_error("spm_bpe: token id exceeds maximum (" + std::to_string(id) + ")");
+    }
+    if (static_cast<std::size_t>(id) >= id_to_piece_.size())
         id_to_piece_.resize(static_cast<std::size_t>(id) + 1);
 }
 

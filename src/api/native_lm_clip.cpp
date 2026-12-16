@@ -1,5 +1,6 @@
 #include "host_lm_internal.h"
 #include "brotensor/json.h"
+#include <cmath>
 #include <fstream>
 
 namespace brolm::api {
@@ -112,14 +113,20 @@ static void decorateClipModel(ObjectBuilder& b) {
     // images in one batched vision-tower forward (up to CLIPScorer::kMaxBatch
     // a pass); element i equals encodeImage(images[i]).
     b.def("encodeImages", 1, [](Value self, std::span<const Value> a) -> Value {
-        auto* w = hostClipModelOf(self);
+        ev::Persistent selfPin(self);
+        auto* w = hostClipModelOf(selfPin.get());
         if (!w || !w->scorer) return ev::throwTypeError("encodeImages: not a ClipModel");
         if (a.empty() || !ev::isObject(a[0]))
             return ev::throwTypeError("encodeImages(images): an array of images required");
-        Value lenVal = ev::getProperty(a[0], "length");
+        ev::Persistent arrPin(a[0]);
+        Value lenVal = ev::getProperty(arrPin.get(), "length");
         if (!ev::isNumber(lenVal))
             return ev::throwTypeError("encodeImages(images): an array of images required");
-        const uint32_t len = static_cast<uint32_t>(ev::toDouble(lenVal));
+        const double lenD = ev::toDouble(lenVal);
+        constexpr uint32_t kMaxClipImages = 4096;
+        if (!std::isfinite(lenD) || lenD < 0.0 || lenD > static_cast<double>(kMaxClipImages))
+            return ev::throwRangeError("encodeImages: array length exceeds limit (4096)");
+        const uint32_t len = static_cast<uint32_t>(lenD);
 
         std::vector<std::vector<float>> nchw(len);
         std::vector<brolm::clip_score::CLIPScorer::ImageRef> refs(len);
@@ -127,7 +134,7 @@ static void decorateClipModel(ObjectBuilder& b) {
             std::vector<uint8_t> rgba;
             int width = 0, height = 0;
             std::string err;
-            if (!readImageArg(ev::getElement(a[0], i), rgba, width, height, err))
+            if (!readImageArg(ev::getElement(arrPin.get(), i), rgba, width, height, err))
                 return ev::throwTypeError("encodeImages: image " + std::to_string(i) + ": " + err);
             nchw[i] = rgbaToNchwSigned(rgba, width, height);
             refs[i] = { nchw[i].data(), height, width };
