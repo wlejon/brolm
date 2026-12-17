@@ -576,6 +576,13 @@ inline std::vector<float> downloadFloats(const brotensor::Tensor& t) {
             out[i] = brotensor::fp16_bits_to_fp32(bits[i]);
         return out;
     }
+    if (t.dtype == brotensor::Dtype::BF16) {
+        std::vector<uint16_t> bits = t.to_host_vector_bf16();
+        std::vector<float> out(bits.size());
+        for (size_t i = 0; i < bits.size(); ++i)
+            out[i] = brotensor::bf16_bits_to_fp32(bits[i]);
+        return out;
+    }
     return t.to_host_vector();
 }
 
