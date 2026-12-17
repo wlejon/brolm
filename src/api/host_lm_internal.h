@@ -30,7 +30,9 @@
 #include <brolm/clip_score.h>
 #include <brolm/nllb.h>
 #include <brolm/t5.h>
+#include <brolm/tokenizer.h>
 #include <brolm/tokenizer_t5.h>
+#include <brolm/laya_tokenizer.h>
 #include <brolm/sampler.h>
 #include <brolm/laya.h>
 #include <brolm/laya_scheduler.h>
@@ -124,6 +126,18 @@ struct HostGemmaTokenizer {
 
 struct HostLlama3Tokenizer {
     std::shared_ptr<brolm::llama3::Tokenizer> tok;
+};
+
+struct HostClipTokenizer {
+    std::shared_ptr<brolm::clip::Tokenizer> tok;
+};
+
+struct HostT5Tokenizer {
+    std::shared_ptr<brolm::t5::Tokenizer> tok;
+};
+
+struct HostHfTokenizer {
+    std::shared_ptr<brolm::laya::LayaTokenizer> tok;
 };
 
 struct LMDecoder {
@@ -291,6 +305,9 @@ extern HostClass g_qwenTokenizerClass;
 extern HostClass g_mistralTokenizerClass;
 extern HostClass g_gemmaTokenizerClass;
 extern HostClass g_llama3TokenizerClass;
+extern HostClass g_clipTokenizerClass;
+extern HostClass g_t5TokenizerClass;
+extern HostClass g_hfTokenizerClass;
 extern HostClass g_lmModelClass;
 extern HostClass g_reflexModelClass;
 extern HostClass g_qwen35ModelClass;
@@ -891,6 +908,10 @@ Value js_loadQwen3VL(Value, std::span<const Value>);
 Value js_loadNllb(Value, std::span<const Value>);
 Value js_loadTokenizer(Value, std::span<const Value>);
 Value js_loadLlama3Tokenizer(Value, std::span<const Value>);
+Value js_loadClipTokenizer(Value, std::span<const Value>);
+Value js_loadT5Tokenizer(Value, std::span<const Value>);
+Value js_loadGemmaTokenizer(Value, std::span<const Value>);
+Value js_loadHfTokenizer(Value, std::span<const Value>);
 Value js_loadClip(Value, std::span<const Value>);
 Value js_loadT5(Value, std::span<const Value>);
 Value js_loadModernBert(Value, std::span<const Value>);

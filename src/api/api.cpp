@@ -133,6 +133,10 @@ void installLM() {
     lmObj.def("loadNllb", 1, js_loadNllb);
     lmObj.def("loadTokenizer", 1, js_loadTokenizer);
     lmObj.def("loadLlama3Tokenizer", 1, js_loadLlama3Tokenizer);
+    lmObj.def("loadClipTokenizer", 1, js_loadClipTokenizer);
+    lmObj.def("loadT5Tokenizer", 1, js_loadT5Tokenizer);
+    lmObj.def("loadGemmaTokenizer", 1, js_loadGemmaTokenizer);
+    lmObj.def("loadHfTokenizer", 1, js_loadHfTokenizer);
     lmObj.def("loadClip", 1, js_loadClip);
     lmObj.def("loadClipModel", 1, js_loadClip);
     lmObj.def("loadT5", 1, js_loadT5);
@@ -149,6 +153,9 @@ void installLM() {
     lmObj.set("MistralTokenizer", g_mistralTokenizerClass.constructor());
     lmObj.set("GemmaTokenizer", g_gemmaTokenizerClass.constructor());
     lmObj.set("Llama3Tokenizer", g_llama3TokenizerClass.constructor());
+    lmObj.set("ClipTokenizer", g_clipTokenizerClass.constructor());
+    lmObj.set("T5Tokenizer", g_t5TokenizerClass.constructor());
+    lmObj.set("HfTokenizer", g_hfTokenizerClass.constructor());
     lmObj.set("LMModel", g_lmModelClass.constructor());
     lmObj.set("LMReflexModel", g_reflexModelClass.constructor());
     lmObj.set("Qwen35Model", g_qwen35ModelClass.constructor());
