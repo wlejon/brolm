@@ -724,11 +724,17 @@ struct AsyncCore {
     std::vector<int32_t> pendingTokens;  // produced, not yet delivered to onToken
     std::string error;                   // set by the worker on a throw
     std::atomic<bool> done{false};
+    std::function<void()> wake;          // the launching thread's (setWake)
 
     bool cancelled() const { return handle->cancelled.load(std::memory_order_acquire); }
+    // Something for tickLMAsync: whoever waits on the handle, and the host's loop.
+    void tell() {
+        handle->notify();
+        if (wake) wake();
+    }
     void pushToken(int32_t id) {
         { std::lock_guard<std::mutex> lk(mu); pendingTokens.push_back(id); }
-        handle->notify();
+        tell();
     }
 };
 
@@ -749,6 +755,8 @@ struct AsyncJob {
     }
 };
 
+// What setWake gave this thread (api.cpp); empty without one.
+const std::function<void()>& threadWake();
 std::shared_ptr<AsyncJob> newAsyncJob();
 // Start `work` on the job's thread and return its AsyncHandle.
 Value launchAsyncJob(std::shared_ptr<AsyncJob> job, std::function<void(AsyncCore&)> work);

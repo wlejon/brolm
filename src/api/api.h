@@ -43,6 +43,12 @@ void installLM();
 /// are queued as microtasks; a host that wants them to run this frame drains microtasks after.
 void tickLMAsync();
 
+/// For a host whose loop sleeps until something happens: `wake` is called, from any thread, each
+/// time what the calling thread starts from now on has something for its tickLMAsync (a token, a
+/// finished job, a settled promise). Per thread. It must be safe to call after that thread has
+/// ended, and must not call back into brolm.
+void setWake(std::function<void()> wake);
+
 /// Stops every LayaModel's device threads and frees their replicas, and drops this thread's
 /// unsettled Laya promises. Call at engine shutdown, before the runtime and brotensor go away.
 void shutdownLM();

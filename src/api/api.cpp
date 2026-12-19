@@ -18,6 +18,15 @@ void setPathResolver(std::function<std::string(const std::string&)> resolver) {
     pathResolverSlot() = std::move(resolver);
 }
 
+static std::function<void()>& wakeSlot() {
+    static thread_local std::function<void()> slot;
+    return slot;
+}
+
+void setWake(std::function<void()> wake) { wakeSlot() = std::move(wake); }
+
+const std::function<void()>& threadWake() { return wakeSlot(); }
+
 std::string resolvePath(const std::string& path) {
     auto& r = pathResolverSlot();
     return r ? r(path) : path;

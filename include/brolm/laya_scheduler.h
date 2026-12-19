@@ -157,6 +157,9 @@ public:
     void wait_ready();
     // Non-blocking: true once loaded (or failed — then `error` is set).
     bool poll_ready(std::string* error = nullptr) const;
+    // Calls `fn` once, when poll_ready turns true: from a loading thread, or
+    // here if it already has. `fn` must not call the scheduler.
+    void on_ready(std::function<void()> fn);
 
     // Tokenize on the calling thread (so an option-fit error throws here,
     // before anything is queued) and queue the request. Blocks until ready.

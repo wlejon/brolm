@@ -46,6 +46,7 @@ std::shared_ptr<AsyncJob> newAsyncJob() {
     auto job = std::make_shared<AsyncJob>();
     job->core = std::make_shared<AsyncCore>();
     job->core->handle = std::make_shared<HostAsyncHandle>();
+    job->core->wake = threadWake();
     return job;
 }
 
@@ -61,7 +62,7 @@ Value launchAsyncJob(std::shared_ptr<AsyncJob> job, std::function<void(AsyncCore
             core->error = "unknown error";
         }
         core->done.store(true, std::memory_order_release);
-        core->handle->notify();
+        core->tell();
     });
     t_jobs.push_back(job);
     return makeAsyncHandleValue(core->handle);

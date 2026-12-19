@@ -15,6 +15,9 @@
 //   brolm_hf logits <dir> --ids 1,2,3 [--image a.ppm [--next b.ppm]] [--out file.f32]
 //       The logits after a prompt, the picture (or two frames of a video)
 //       standing at its one placeholder id.
+//   brolm_hf logits <dir> --ids 1,2,3 --by N [--head M] --out file.f32
+//       Every position's logits, the first M ids read at once and the rest
+//       N at a time (0: all at once): how much the way of reading matters.
 
 #include "brolm/hf.h"
 #include "brolm/hf_draft.h"
@@ -92,6 +95,7 @@ int run(int argc, char** argv) {
     const std::string cmd = argv[1];
     const std::string dir = argv[2];
     std::string ids_s, out, image, next_image;
+    int head = 0, by = -1;
     int new_tokens = 32, prompt = 128, reps = 3, max_pixels = 1 << 20;
     float draft_margin = 0.0f, draft_stop_margin = 0.0f;
     bool profile = false;
@@ -115,6 +119,8 @@ int run(int argc, char** argv) {
         else if (a == "--out") out = next();
         else if (a == "--image") image = next();
         else if (a == "--next") next_image = next();
+        else if (a == "--head") head = std::stoi(next());
+        else if (a == "--by") by = std::stoi(next());
         else if (a == "--max-pixels") max_pixels = std::stoi(next());
         else if (a == "--bidirectional") opts.bidirectional = true;
         else if (a == "--bf16") opts.bf16 = true;
@@ -177,6 +183,22 @@ int run(int argc, char** argv) {
                 if (nw != w || nh != h) throw std::runtime_error("--next is another size than --image");
             }
             pics.push_back(model->see(chw.data(), h, w, max_pixels, second.empty() ? nullptr : second.data()));
+        }
+        if (by >= 0) {
+            // Every position's row: the first `head` ids at once, then `by` at a time (0: the rest at once).
+            if (!pics.empty()) throw std::runtime_error("logits --by reads text only");
+            const int L = static_cast<int>(ids.size());
+            std::ofstream f(out, std::ios::binary);
+            model->allocate_cache(L + 1);
+            for (int at = 0; at < L;) {
+                const int n = at < head ? head - at : std::min(by > 0 ? by : L, L - at);
+                bt::Tensor rows;
+                model->forward(ids.data() + at, n, rows);
+                const std::vector<float> h = to_host_f32(rows);
+                f.write(reinterpret_cast<const char*>(h.data()), static_cast<std::streamsize>(h.size() * sizeof(float)));
+                at += n;
+            }
+            return 0;
         }
         const brolm::hf::Prompt p = model->make_prompt(ids, std::move(pics));
         bt::Tensor logits;

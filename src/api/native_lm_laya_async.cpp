@@ -29,6 +29,7 @@ using LayaSettle = std::function<void(const ev::Persistent& promise)>;
 struct LayaMailbox {
     std::mutex mu;
     std::vector<std::pair<uint64_t, LayaSettle>> ready;
+    std::function<void()> wake;  // the owning thread's (setWake)
 };
 
 namespace {
@@ -73,12 +74,21 @@ Value makeError(const std::string& msg) {
 
 void LayaPost::operator()(LayaSettle settle) const {
     if (!box) return;
-    std::lock_guard<std::mutex> lk(box->mu);
-    box->ready.emplace_back(id, std::move(settle));
+    std::function<void()> wake;
+    {
+        std::lock_guard<std::mutex> lk(box->mu);
+        box->ready.emplace_back(id, std::move(settle));
+        wake = box->wake;
+    }
+    if (wake) wake();
 }
 
 LayaPost layaTrackPromise(Value promise, std::shared_ptr<void> keepalive) {
     if (!t_box) t_box = std::make_shared<LayaMailbox>();
+    {
+        std::lock_guard<std::mutex> lk(t_box->mu);
+        t_box->wake = threadWake();
+    }
     const uint64_t id = ++t_next_id;
     Pending p;
     p.promise = ev::Persistent(promise);
@@ -89,6 +99,7 @@ LayaPost layaTrackPromise(Value promise, std::shared_ptr<void> keepalive) {
 
 void layaTrackLoad(Value promise, std::shared_ptr<brolm::laya::Scheduler> sched) {
     layaRegisterScheduler(sched);
+    if (threadWake()) sched->on_ready(threadWake());
     PendingLoad l;
     l.promise = ev::Persistent(promise);
     l.sched = std::move(sched);

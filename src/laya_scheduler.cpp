@@ -99,6 +99,12 @@ struct Scheduler::Impl {
     int idle = 0, loaded = 0;
     bool ready = false, stop = false, shut = false;
     std::string load_error;
+    std::function<void()> when_ready;
+    // With `mu` held, once `ready` is set.
+    void tell_ready() {
+        ready_cv.notify_all();
+        if (when_ready) std::exchange(when_ready, nullptr)();
+    }
     uint64_t next_seq = 0, batch_seq = 0;
 
     // Cost model: forward ms ~= corr * (fit_a + fit_b * bucket(rows)).
@@ -235,7 +241,7 @@ void Scheduler::Impl::run(Worker& w) {
             if (++loaded == static_cast<int>(workers.size())) {
                 if (load_error.empty()) finish_load();
                 else ready = true;
-                ready_cv.notify_all();
+                tell_ready();
             }
             ready_cv.wait(lk, [&] { return ready; });
             if (!load_error.empty()) return;
@@ -260,7 +266,7 @@ void Scheduler::Impl::run(Worker& w) {
         if (load_error.empty()) load_error = "device " + std::to_string(w.device) + ": " + e.what();
         if (!ready && ++loaded == static_cast<int>(workers.size())) {
             ready = true;
-            ready_cv.notify_all();
+            tell_ready();
         }
     }
 }
@@ -500,6 +506,12 @@ void Scheduler::wait_ready() {
     std::unique_lock<std::mutex> lk(impl_->mu);
     impl_->ready_cv.wait(lk, [&] { return impl_->ready; });
     if (!impl_->load_error.empty()) throw std::runtime_error("laya::Scheduler: load failed: " + impl_->load_error);
+}
+
+void Scheduler::on_ready(std::function<void()> fn) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->ready) fn();
+    else impl_->when_ready = std::move(fn);
 }
 
 bool Scheduler::poll_ready(std::string* error) const {
