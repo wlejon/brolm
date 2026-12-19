@@ -12,6 +12,9 @@
 //       Final hidden states (L x hidden, FP32).
 //   brolm_hf see <dir> --image file.ppm [--max-pixels N] [--out file.f32]
 //       The rows the checkpoint's vision tower makes of a picture (binary PPM).
+//   brolm_hf logits <dir> --ids 1,2,3 [--image a.ppm [--next b.ppm]] [--out file.f32]
+//       The logits after a prompt, the picture (or two frames of a video)
+//       standing at its one placeholder id.
 
 #include "brolm/hf.h"
 #include "brolm/hf_draft.h"
@@ -81,14 +84,14 @@ std::vector<float> to_host_f32(const bt::Tensor& t) {
 int run(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr,
-                     "usage: brolm_hf describe|generate|bench|encode|see <dir> [--ids a,b,c] [--new N] "
+                     "usage: brolm_hf describe|generate|bench|encode|see|logits <dir> [--ids a,b,c] [--new N] "
                      "[--prompt N] [--reps R] [--out file] [--bidirectional] [--bf16] [--q4-trunk] "
                      "[--draft <dir>] [--draft-k K]\n");
         return 2;
     }
     const std::string cmd = argv[1];
     const std::string dir = argv[2];
-    std::string ids_s, out, image;
+    std::string ids_s, out, image, next_image;
     int new_tokens = 32, prompt = 128, reps = 3, max_pixels = 1 << 20;
     float draft_margin = 0.0f, draft_stop_margin = 0.0f;
     bool profile = false;
@@ -111,6 +114,7 @@ int run(int argc, char** argv) {
         else if (a == "--profile") profile = true;
         else if (a == "--out") out = next();
         else if (a == "--image") image = next();
+        else if (a == "--next") next_image = next();
         else if (a == "--max-pixels") max_pixels = std::stoi(next());
         else if (a == "--bidirectional") opts.bidirectional = true;
         else if (a == "--bf16") opts.bf16 = true;
@@ -156,6 +160,34 @@ int run(int argc, char** argv) {
             std::ofstream f(out, std::ios::binary);
             f.write(reinterpret_cast<const char*>(pic->rows.data()),
                     static_cast<std::streamsize>(pic->rows.size() * sizeof(float)));
+        }
+        return 0;
+    }
+
+    if (cmd == "logits") {
+        const std::vector<int32_t> ids = parse_ids(ids_s);
+        if (ids.empty()) throw std::runtime_error("logits needs --ids");
+        std::vector<std::shared_ptr<const brolm::hf::Picture>> pics;
+        if (!image.empty()) {
+            int w = 0, h = 0, nw = 0, nh = 0;
+            const std::vector<float> chw = read_ppm(image, w, h);
+            std::vector<float> second;
+            if (!next_image.empty()) {
+                second = read_ppm(next_image, nw, nh);
+                if (nw != w || nh != h) throw std::runtime_error("--next is another size than --image");
+            }
+            pics.push_back(model->see(chw.data(), h, w, max_pixels, second.empty() ? nullptr : second.data()));
+        }
+        const brolm::hf::Prompt p = model->make_prompt(ids, std::move(pics));
+        bt::Tensor logits;
+        model->read_prompt(p, static_cast<int>(p.ids.size()) + 1, logits);
+        const std::vector<float> row = to_host_f32(logits);
+        const auto top = std::max_element(row.begin(), row.end());
+        std::printf("%zu tokens read; highest logit %.5f at %d\n", p.ids.size(), *top,
+                    static_cast<int>(top - row.begin()));
+        if (!out.empty()) {
+            std::ofstream f(out, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size() * sizeof(float)));
         }
         return 0;
     }
