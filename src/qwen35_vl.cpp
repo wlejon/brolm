@@ -141,12 +141,10 @@ void VLM::load_from_directory(const std::string& dir) {
     for (const auto& f : shards) shard_ptrs.push_back(&f);
 
     // 4. Vision tower + text model. Both ports already know their `model.*`
-    //    prefixes; the vision tower takes a single file (it only needs
-    //    `model.visual.*` which always lands in the first shard for the
-    //    Qwen3.5 lineup), the text model takes the shard list.
+    //    prefixes and take the shard list.
     vision_ = std::make_unique<VisionTower>(cfg_.model_cfg.vision,
                                             cfg_.model_cfg.text.hidden_size);
-    vision_->load_weights(*shard_ptrs.front());
+    vision_->load_weights(shard_ptrs);
 
     text_ = std::make_unique<TextModel>(cfg_.model_cfg.text);
     text_->load_weights(shard_ptrs);

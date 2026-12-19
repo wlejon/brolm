@@ -388,6 +388,20 @@ std::unique_ptr<Hybrid> Hybrid::build(const HfConfig& cfg, const Tensors& t, con
     for (int i = 0; i < a.rot / 2; ++i)
         y->inv_freq[static_cast<std::size_t>(i)] =
             static_cast<float>(std::pow(static_cast<double>(a.theta), -2.0 * i / a.rot));
+    // M-RoPE, interleaved: t h w t h w ... while h and w have frequencies
+    // left of their mrope_section counts, then t.
+    y->rope_axis.assign(y->inv_freq.size(), 0);
+    if (const json::Value* sec = rp ? rp->find("mrope_section") : nullptr; sec && sec->is_array()) {
+        const auto& n = sec->as_array();
+        const json::Value* il = rp->find("mrope_interleaved");
+        if (n.size() != 3 || !il || !il->is_bool() || !il->as_bool())
+            fail("hybrid: mrope_section must be three interleaved counts");
+        for (int ax = 1; ax < 3; ++ax)
+            for (int k = 0; k < static_cast<int>(n[static_cast<std::size_t>(ax)].as_number()); ++k) {
+                if (3 * k + ax >= a.rot / 2) fail("hybrid: mrope_section has more frequencies than are turned");
+                y->rope_axis[static_cast<std::size_t>(3 * k + ax)] = ax;
+            }
+    }
 
     arch.model_type = cfg.str({"model_type"});
     if (const json::Value* ar = cfg.root.find("architectures"); ar && ar->is_array() && !ar->as_array().empty())

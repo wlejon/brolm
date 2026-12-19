@@ -131,9 +131,30 @@ struct LoadOptions {
     // Quantize large hybrid trunk projections (and lm_head when enabled) to Q4_K
     // instead of Q8_0 to cut per-token DRAM bandwidth on unified-memory GPUs.
     bool q4_trunk = false;
+    // Load the vision tower of a hybrid checkpoint directory that holds one.
+    bool vision = true;
 };
 
 class Model;
+struct DraftState;
+
+// A picture as the vision tower sees it: h x w merged patches, a row
+// (hidden, FP32) each, row-major.
+struct Picture {
+    int h = 0, w = 0;
+    uint64_t key = 0;  // of its pixels
+    std::vector<float> rows;
+};
+
+// What a decode starts from (Model::make_prompt).
+struct Prompt {
+    std::vector<int32_t> ids;  // a picture's placeholder stands once per row
+    std::vector<std::shared_ptr<const Picture>> pictures;
+    std::vector<int> at;       // the first row of each
+    // The first `keep` ids begin later prompts too, which then read on from
+    // there. 0: none do.
+    int keep = 0;
+};
 
 // One sequence's running state: its KV cache, the scratch its forwards use
 // and its captured decode step. A Model's weights are read-only, so any
@@ -210,6 +231,27 @@ public:
     // Rolls the cache back to `len` (0 <= len <= cache_len): the next forward
     // appends at `len`, positions restarting there (speculative drafts).
     void truncate_cache(int len);
+
+    // ── prompts and pictures ──
+    // Whether the checkpoint's vision tower was loaded (a Qwen4 hybrid's).
+    bool has_vision() const;
+    // A picture of 3 x H x W floats in [0, 1], scaled down to at most
+    // `max_pixels`; with `next`, two frames of a video, one after the other.
+    std::shared_ptr<const Picture> see(const float* chw, int H, int W, int max_pixels, const float* next = nullptr);
+    // `ids` holds one image or video placeholder token for each picture, in
+    // order; `keep` counts ids as given.
+    Prompt make_prompt(const std::vector<int32_t>& ids, std::vector<std::shared_ptr<const Picture>> pictures = {},
+                       int keep = 0) const;
+    // Makes the cache hold the prompt, with room for `capacity` tokens, and
+    // writes `logits` := (1, vocab) for its last one. Goes back to the longest
+    // start kept from the prompts before that begins this one, and returns
+    // that length: only what follows was read. `last_hidden` also takes the
+    // drafter (draft_state()) through the prompt, and receives the last
+    // token's hidden row.
+    int read_prompt(const Prompt& p, int capacity, brotensor::Tensor& logits,
+                    brotensor::Tensor* last_hidden = nullptr);
+    DraftState& draft_state();
+
     // Appends L tokens and writes `logits` := (1, vocab) for the last one.
     // `hidden`, when given, receives all (L, hidden) final hidden states.
     void forward_last(const int32_t* ids, int L, brotensor::Tensor& logits,
@@ -257,10 +299,14 @@ public:
 
     std::atomic<bool> busy{false};
 
+    struct Impl;
+
 private:
+    friend struct Hybrid* hybrid_of(Model& m);
     Model();
     State& own();
-    struct Impl;
+    // The cache no longer holds the last prompt past `len`.
+    void forget_prompt(int len);
     std::unique_ptr<Impl> impl_;
     std::unique_ptr<State> own_;
     Config config_;

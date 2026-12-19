@@ -37,27 +37,28 @@ void Hybrid::indexer_tables(HyState& s, int L, Mode mode) {
         return;
     }
     const int R = a.ix_ratio, half = a.hd / 2, ih = a.ix_hd / 2;
+    const bt::Tensor &cos_of = cos_rows(s), &sin_of = sin_rows(s);
     if (mode == Mode::Step) {
         const int g = s.len / R;
         for (bt::Tensor* t : {&s.icos, &s.isin, &s.gcos, &s.gsin})
             brolm::detail::resize_like(*t, 1, ih, bt::Dtype::FP32, dev);
-        bt::copy_d2d(cos_all, s.len * half, s.icos, 0, ih);
-        bt::copy_d2d(sin_all, s.len * half, s.isin, 0, ih);
-        bt::copy_d2d(cos_all, g * R * half, s.gcos, 0, ih);
-        bt::copy_d2d(sin_all, g * R * half, s.gsin, 0, ih);
+        bt::copy_d2d(cos_of, s.len * half, s.icos, 0, ih);
+        bt::copy_d2d(sin_of, s.len * half, s.isin, 0, ih);
+        bt::copy_d2d(cos_of, g * R * half, s.gcos, 0, ih);
+        bt::copy_d2d(sin_of, g * R * half, s.gsin, 0, ih);
         s.sparse = (s.len + 1) / R > a.ix_budget / R;
         return;
     }
     const int g0 = s.len / R, g1 = (s.len + L) / R;
     brolm::detail::resize_like(s.icos, L, ih, bt::Dtype::FP32, dev);
     brolm::detail::resize_like(s.isin, L, ih, bt::Dtype::FP32, dev);
-    bt::copy_d2d_strided(cos_all, s.len * half, half, s.icos, 0, ih, ih, L);
-    bt::copy_d2d_strided(sin_all, s.len * half, half, s.isin, 0, ih, ih, L);
+    bt::copy_d2d_strided(cos_of, s.len * half, half, s.icos, 0, ih, ih, L);
+    bt::copy_d2d_strided(sin_of, s.len * half, half, s.isin, 0, ih, ih, L);
     if (g1 > g0) {
         brolm::detail::resize_like(s.gcos, g1 - g0, ih, bt::Dtype::FP32, dev);
         brolm::detail::resize_like(s.gsin, g1 - g0, ih, bt::Dtype::FP32, dev);
-        bt::copy_d2d_strided(cos_all, g0 * R * half, R * half, s.gcos, 0, ih, ih, g1 - g0);
-        bt::copy_d2d_strided(sin_all, g0 * R * half, R * half, s.gsin, 0, ih, ih, g1 - g0);
+        bt::copy_d2d_strided(cos_of, g0 * R * half, R * half, s.gcos, 0, ih, ih, g1 - g0);
+        bt::copy_d2d_strided(sin_of, g0 * R * half, R * half, s.gsin, 0, ih, ih, g1 - g0);
     }
     s.sparse = g1 > a.ix_budget / R;
 }

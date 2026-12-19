@@ -28,10 +28,10 @@ namespace {
     throw std::runtime_error("qwen35::VisionTower: " + msg);
 }
 
-const st::TensorView& need(const st::File& f, const std::string& key) {
-    const auto* v = f.find(key);
-    if (!v) throw std::runtime_error("qwen35::VisionTower: missing tensor '" + key + "'");
-    return *v;
+const st::TensorView& need(const std::vector<const st::File*>& shards, const std::string& key) {
+    for (const st::File* f : shards)
+        if (const auto* v = f->find(key)) return *v;
+    throw std::runtime_error("qwen35::VisionTower: missing tensor '" + key + "'");
 }
 
 // Download a compute-dtype tensor to a host FP32 vector. The vision tower has
@@ -150,7 +150,9 @@ VisionTower::~VisionTower() = default;
 
 // ─── load_weights ──────────────────────────────────────────────────────────
 
-void VisionTower::load_weights(const st::File& f, const std::string& prefix) {
+void VisionTower::load_weights(const st::File& f, const std::string& prefix) { load_weights({&f}, prefix); }
+
+void VisionTower::load_weights(const std::vector<const st::File*>& f, const std::string& prefix) {
     const int D     = cfg_.hidden_size;
     const int F     = cfg_.intermediate_size;
     const int C     = cfg_.in_channels;

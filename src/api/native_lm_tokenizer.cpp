@@ -101,6 +101,17 @@ static void decorateQwenTokenizer(ObjectBuilder& b) {
         });
     });
 
+    b.def("encodeOrdinary", 1, [](Value self, std::span<const Value> a) -> Value {
+        auto* w = hostQwenTokenizerOf(self);
+        if (!w || !w->tok) return ev::throwTypeError("encodeOrdinary: not a QwenTokenizer");
+        if (a.empty() || !ev::isString(a[0])) return ev::throwTypeError("encodeOrdinary(text): text required");
+        std::string text = ev::toUtf8(a[0]);
+        return callLmOp("encodeOrdinary: ", [&]() -> Value {
+            auto ids = w->tok->encode_ordinary(text);
+            return makeInt32Array(ids.data(), ids.size());
+        });
+    });
+
     b.def("decode", 1, [](Value self, std::span<const Value> a) -> Value {
         auto* w = hostQwenTokenizerOf(self);
         if (!w || !w->tok) return ev::throwTypeError("decode: not a QwenTokenizer");

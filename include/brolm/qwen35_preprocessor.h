@@ -13,7 +13,8 @@
 //                   max_pixels) — keep aspect ratio, round each side to a
 //                   multiple of `factor`, scale down/up if total pixel count
 //                   leaves [min, max].
-//   2. Bilinear resize (per-channel, align_corners=False / center-pixel rule).
+//   2. Bicubic resize, the filter widened by the scale when shrinking (HF's
+//      resample=BICUBIC with antialias), to whole 8-bit levels.
 //   3. Normalise: (x - mean) / std per channel.
 //   4. Patchify with reshape + permute (see qwen35_preprocessor.cpp for the
 //      exact axis order — must match HF or the vision tower silently misreads
@@ -90,8 +91,10 @@ struct PreprocessedImage {
 // Returns an owning PreprocessedImage. Throws std::runtime_error with the
 // "qwen35::preprocess_image: " prefix on bad inputs (e.g. zero-size image,
 // extreme aspect ratio rejected by smart_resize).
+// With `next_chw` (the same size), the patches hold two frames of a video, one
+// after the other, instead of the one image twice.
 PreprocessedImage preprocess_image(const float* image_chw, int H, int W,
-                                   const PreprocessConfig& cfg);
+                                   const PreprocessConfig& cfg, const float* next_chw = nullptr);
 
 // HF `smart_resize`. Public so callers can pre-compute the resized shape (e.g.
 // to budget context for `<|image_pad|>` tokens) without doing the resize+

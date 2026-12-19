@@ -210,11 +210,29 @@ static void decorateAsyncHandle(ObjectBuilder& b) {
 // LMModel Autoregressive Generation Core
 // ═══════════════════════════════════════════════════════════════════════════
 
+// What a decode reads: the ids, and from its options the pictures that stand
+// at their placeholders and how much of the ids later prompts begin with too.
+struct PromptArg {
+    std::vector<int32_t> ids;
+    std::vector<VlmImage> images;
+    int maxPixels = 1 << 20;
+    int keep = 0;
+};
+
+static bool readPromptOpts(Value opts, PromptArg& p, std::string& err) {
+    if (!ev::isObject(opts)) return true;
+    ev::Persistent o(opts);
+    double d = 0;
+    if (propNumber(o.get(), "keepPrefix", d)) p.keep = clampDoubleToInt(d, 0, 1 << 24);
+    if (propNumber(o.get(), "maxPixels", d)) p.maxPixels = clampDoubleToInt(d, 1, 1 << 24);
+    return readVlmImages(o.get(), p.images, err);
+}
+
 // The decode loop: prefill, then one token at a time. Repetition / frequency /
 // presence / DRY penalties read the whole context (prompt + generated), and
 // opts.grammar masks every step against the paired tokenizer's token text.
 static std::vector<int32_t> runDecode(HostLMModel& hm,
-                                      const std::vector<int32_t>& prompt,
+                                      const PromptArg& arg,
                                       int eos_id,
                                       const brolm::qwen::GenerateOptions& opts,
                                       const std::function<bool(int32_t)>& onToken = nullptr,
@@ -222,7 +240,19 @@ static std::vector<int32_t> runDecode(HostLMModel& hm,
                                       int draftStep = -1) {
     LMDecoder& model = *hm.model;
     std::vector<int32_t> generated;
-    if (prompt.empty() || opts.max_new_tokens <= 0) return generated;
+    if (arg.ids.empty() || opts.max_new_tokens <= 0) return generated;
+    hm.lastStats = {};
+
+    brolm::hf::Prompt read;
+    if (auto* hfm = model.hfModel()) {
+        std::vector<std::shared_ptr<const brolm::hf::Picture>> pics;
+        for (const VlmImage& im : arg.images)
+            pics.push_back(hfm->see(im.chw.data(), im.H, im.W, arg.maxPixels, im.next.empty() ? nullptr : im.next.data()));
+        read = hfm->make_prompt(arg.ids, std::move(pics), arg.keep);
+    } else if (!arg.images.empty()) {
+        throw std::runtime_error("this model takes no images");
+    }
+    const std::vector<int32_t>& prompt = model.hfModel() ? read.ids : arg.ids;
 
     // Route through lossless speculative decoding when an HF draft model is attached.
     if (auto* hfm = model.hfModel(); hfm && hfm->has_draft()) {
@@ -240,8 +270,8 @@ static std::vector<int32_t> runDecode(HostLMModel& hm,
             };
             brolm::detail::TokenCallback cb;
             if (onToken) cb = [&onToken](int32_t id, const std::string&) { return onToken(id); };
-            return brolm::hf::generate_speculative(*hfm, prompt, eos_id, opts, dec, std::move(cb), cancel, effK,
-                                                   nullptr, pieces);
+            return brolm::hf::generate_speculative(*hfm, read, eos_id, opts, dec, std::move(cb), cancel, effK,
+                                                   &hm.lastStats, pieces);
         }
     }
 
@@ -255,16 +285,26 @@ static std::vector<int32_t> runDecode(HostLMModel& hm,
         grammar = opts.grammar->clone();
     }
 
-    model.allocateCache(static_cast<int>(prompt.size()) + opts.max_new_tokens);
+    const int room = static_cast<int>(prompt.size()) + opts.max_new_tokens;
     std::mt19937_64 rng(opts.sampling.seed);
     const bool stop = opts.stop_on_eos && eos_id >= 0;
     std::vector<int32_t> context = prompt;
 
     brotensor::Tensor logits;
-    model.forwardLast(prompt.data(), static_cast<int>(prompt.size()), logits);
+    const auto t0 = std::chrono::steady_clock::now();
+    hm.lastStats.prompt = static_cast<int>(prompt.size());
+    if (auto* hfm = model.hfModel()) {
+        hm.lastStats.reused = hfm->read_prompt(read, room, logits);
+    } else {
+        model.allocateCache(room);
+        model.forwardLast(prompt.data(), static_cast<int>(prompt.size()), logits);
+    }
     while (true) {
         if (cancel && cancel->load(std::memory_order_acquire)) break;
         std::vector<float> row = lastRowFp32(logits);
+        if (generated.empty())
+            hm.lastStats.prompt_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         // The mask also excludes tokens with no text (Grammar::mask_logits);
         // the stop token passes only when it stops, and a row with nothing
         // left allowed ends the decode (the sampler would return a masked id).
@@ -341,6 +381,11 @@ static void decorateLMModel(ObjectBuilder& b) {
         auto* w = hostLMModelOf(self);
         return ev::fromBool(w && w->model && w->model->hasDraft());
     });
+    b.accessor("hasVision", [](Value self, std::span<const Value>) {
+        auto* w = hostLMModelOf(self);
+        auto* m = w && w->model ? w->model->hfModel() : nullptr;
+        return ev::fromBool(m && m->has_vision());
+    });
 
     b.def("allocateCache", 1, [](Value self, std::span<const Value> a) -> Value {
         auto* w = hostLMModelOf(self);
@@ -399,8 +444,11 @@ static void decorateLMModel(ObjectBuilder& b) {
 
         ev::Persistent arg0P(a[0]);
         ev::Persistent optsP(a.size() >= 2 ? a[1] : ev::undefined());
-        std::vector<int32_t> prompt = readInt32Array(arg0P.get());
-        if (prompt.empty()) return ev::throwTypeError("generate: promptIds must be non-empty");
+        PromptArg prompt;
+        prompt.ids = readInt32Array(arg0P.get());
+        if (prompt.ids.empty()) return ev::throwTypeError("generate: promptIds must be non-empty");
+        std::string err;
+        if (!readPromptOpts(optsP.get(), prompt, err)) return ev::throwTypeError("generate: " + err);
 
         brolm::qwen::GenerateOptions opts;
         int eos_id = w->defaultEos;
@@ -429,8 +477,9 @@ static void decorateLMModel(ObjectBuilder& b) {
         ev::Persistent arg0P(a[0]);
         ev::Persistent arg1P(a[1]);
         ev::Persistent arg2P(a.size() >= 3 ? a[2] : ev::undefined());
-        std::vector<int32_t> prompt = readInt32Array(arg0P.get());
-        if (prompt.empty()) return ev::throwTypeError("generateStream: promptIds must be non-empty");
+        PromptArg prompt;
+        prompt.ids = readInt32Array(arg0P.get());
+        if (prompt.ids.empty()) return ev::throwTypeError("generateStream: promptIds must be non-empty");
 
         // generateStream(ids, onToken) or generateStream(ids, opts, onToken).
         const bool hasThree = a.size() >= 3 && ev::isFunction(arg2P.get());
@@ -445,6 +494,8 @@ static void decorateLMModel(ObjectBuilder& b) {
             opts = parseGenerateOptions(arg1P.get());
             eos_id = eosFor(*w, arg1P.get());
             draftStep = draftStepFor(arg1P.get());
+            std::string err;
+            if (!readPromptOpts(arg1P.get(), prompt, err)) return ev::throwTypeError("generateStream: " + err);
         }
 
         std::function<bool(int32_t)> hook = [&tokenCb](int32_t id) -> bool {
@@ -756,6 +807,8 @@ Value js_loadHf(Value, std::span<const Value> a) {
 
 struct GenResult {
     std::vector<int32_t> ids;
+    bool counted = false;  // `stats` was filled (an LMModel's decode)
+    brolm::hf::SpecStats stats;
 };
 
 static void finishGenerate(const std::shared_ptr<GenResult>& res, AsyncJob& j) {
@@ -775,6 +828,11 @@ static void finishGenerate(const std::shared_ptr<GenResult>& res, AsyncJob& j) {
     if (!err.empty()) {
         ev::Persistent e(ev::fromUtf8(err));
         info.set(ev::setProperty(info.get(), "error", e.get()));
+    }
+    if (res->counted) {
+        info.set(ev::setProperty(info.get(), "promptTokens", ev::fromDouble(res->stats.prompt)));
+        info.set(ev::setProperty(info.get(), "reusedTokens", ev::fromDouble(res->stats.reused)));
+        info.set(ev::setProperty(info.get(), "promptMs", ev::fromDouble(res->stats.prompt_ms)));
     }
     callRooted(j.onDone, {&ids, &info});
 }
@@ -829,9 +887,12 @@ Value js_lm_generate(Value, std::span<const Value> a) {
     if (auto* w = hostLMModelOf(modelP.get())) {
         if (!w->model || !w->weights_loaded)
             return ev::throwError("generate: weights not loaded");
-        std::vector<int32_t> prompt = readInt32Array(promptP.get());
-        if (prompt.empty())
+        PromptArg prompt;
+        prompt.ids = readInt32Array(promptP.get());
+        if (prompt.ids.empty())
             return ev::throwTypeError("generate: promptIds must be non-empty for LMModel");
+        std::string err;
+        if (!readPromptOpts(optsP.get(), prompt, err)) return ev::throwTypeError("generate: " + err);
         brolm::qwen::GenerateOptions opts = parseGenerateOptions(optsP.get());
         if (opts.max_new_tokens <= 0)
             return ev::throwTypeError("generate: opts.maxNewTokens must be > 0");
@@ -857,6 +918,8 @@ Value js_lm_generate(Value, std::span<const Value> a) {
                 core.pushToken(tok);
                 return !core.cancelled();
             }, &core.handle->cancelled, draftStep);
+            res->stats = w->lastStats;
+            res->counted = true;
         });
     }
 

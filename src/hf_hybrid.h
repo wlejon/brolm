@@ -139,6 +139,24 @@ struct HyState {
     // from its unfinished group (clamped to the cache row)]
     bt::Tensor stage_f, stage_i;
 
+    // Positions. Until a picture is read a row's position is its index and the
+    // rotary rows come from the model's tables. From then on `placed` is set:
+    // cos_s / sin_s (max_seq, hd / 2) hold each cached row's own rotary rows,
+    // and a text row at index i stands at position i + delta.
+    bool placed = false;
+    int delta = 0;
+    bt::Tensor cos_s, sin_s;
+
+    // Lengths the state can be taken back to: the caches of the full layers
+    // only ever grow by rows, so a mark is the recurrent states at its length.
+    struct Mark {
+        int len = 0, delta = 0;
+        bool placed = false;
+        std::vector<int32_t> ctx;
+        std::vector<bt::Tensor> conv, rec, ple_conv;
+    };
+    std::vector<Mark> marks;
+
     // One-window speculative rollback checkpoint (populated on !last_only
     // forwards with 1 <= L <= kSpecMaxL, replayed on truncate() with zero
     // extra matmuls).
@@ -146,6 +164,16 @@ struct HyState {
     std::vector<int32_t> spec_ctx, spec_ids;
     std::vector<bt::Tensor> snap_conv, snap_rec, snap_ple_conv;
     std::vector<bt::Tensor> spec_lqkv32, spec_lab32, spec_pgn;
+};
+
+// What a forward reads beside its ids when pictures stand among them: where
+// each row stands (t, h, w; L each), and the embedding rows (FP32, H each)
+// that take the place of the ids' own at rows `at`. The n-gram embeddings
+// still read the ids, placeholders included.
+struct HyPictures {
+    std::vector<int32_t> t, h, w;
+    std::vector<int> at;
+    std::vector<const float*> rows;
 };
 
 struct Hybrid {
@@ -161,6 +189,7 @@ struct Hybrid {
     std::vector<HyLayer> layers;
     std::vector<HyPle> ple;
     std::vector<float> inv_freq;  // rot / 2 frequencies, 0 past them
+    std::vector<int> rope_axis;   // which of (t, h, w) turns each frequency; all t without mrope_section
     bt::Tensor cos_all, sin_all;  // (rope_cap, hd / 2)
     int rope_cap = 0;
     bt::Tensor ix_mean;           // (ix_hd, ratio * ix_hd): a group's mean key
@@ -173,15 +202,25 @@ struct Hybrid {
     void make_state(HyState& s, int max_seq) const;
     // Appends L tokens; `logits` := (1, vocab) for the last one, or (L, vocab).
     void forward(HyState& s, const int32_t* ids, int L, bool last_only, bt::Tensor& logits,
-                 bt::Tensor* hidden, bool capture_streams = false);
+                 bt::Tensor* hidden, bool capture_streams = false, const HyPictures* pics = nullptr);
     void reset(HyState& s) const;
+    // Back to `len` tokens: 0, a mark's length, or one within the last
+    // speculative window. Marks past it are dropped.
     void truncate(HyState& s, int len) const;
+    // Makes the present length one truncate() can return to.
+    void mark(HyState& s) const;
     void copy_embeds_f32(const int32_t* ids, int L, float* out) const;
     void lookup_embeds(const int32_t* ids, int L, bt::Dtype out_dt, bt::Tensor& out) const;
 
 private:
     enum class Mode { Prefill, Step };
     void ensure_rope(int n);
+    // Puts the rotary rows of the next L rows in place (from `c0` of pics).
+    void place(HyState& s, int L, const HyPictures* pics, int c0);
+    // The rotary tables by cache row.
+    const bt::Tensor& cos_rows(const HyState& s) const { return s.placed ? s.cos_s : cos_all; }
+    const bt::Tensor& sin_rows(const HyState& s) const { return s.placed ? s.sin_s : sin_all; }
+    void truncate_window(HyState& s, int len) const;
     void ensure_lrep(HyState& s, int L) const;
     // Host rows: the embedding rows of ids (L, H) and each PLE layer's
     // n-gram rows (L, ple_dim), appended to `out` FP32; advances s.ctx.
@@ -205,5 +244,8 @@ private:
     void step(HyState& s, const int32_t* tok, bt::Tensor& logits, bt::Tensor* hidden,
               bool capture_streams = false);
 };
+
+// The stack of a hybrid model, null for another.
+Hybrid* hybrid_of(Model& m);
 
 }  // namespace brolm::hf

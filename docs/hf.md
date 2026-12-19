@@ -117,6 +117,24 @@ layer's cross K / V.
 `brolm::detail::generate` drives a loaded causal model (sampling, penalties,
 grammars).
 
+### Prompts and pictures
+
+`Model::read_prompt` reads a `Prompt` (`make_prompt`: ids, pictures, and how
+many leading ids later prompts share) into the model's own state. It keeps
+the recurrent states at the shared start and at the prompt's end, so a later
+prompt that begins the same reads on from the longest kept start; the
+attached drafter goes back along with the model.
+
+A hybrid checkpoint with a vision tower (`model.visual.*`) loads it unless
+`LoadOptions::vision` is false. `Model::see` turns an image, or two frames of
+a video, into a `Picture`; its rows stand in place of the placeholder's
+embedding, at (time, height, width) positions, and the text after goes on
+from the largest of them. The hashed n-gram embeddings still read the
+placeholder ids, and a QSA group is rotated by its first row's position.
+`brolm_test_hf_prompt` checks this on a random two-layer stack: the same rows
+read whole, in pieces, a step at a time and after going back give the same
+logits.
+
 ## Checked against transformers
 
 `tests/ref/hf_models.json` holds pre-recorded fp32 reference outputs for
@@ -154,5 +172,5 @@ transformers' token for token.
 
 The reader builds the op sequence a hand-written decoder of these families
 would, so a direct implementation buys no speed; it buys whatever its model
-has that the reader does not place (M-RoPE and hybrid attention: Qwen3-VL and
-Qwen3.5 have their own decoders).
+has that the reader does not place (Qwen3-VL and Qwen3.5 have their own
+decoders).

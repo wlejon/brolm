@@ -77,6 +77,9 @@ public:
     // shape/dtype mismatch.
     void load_weights(const brotensor::safetensors::File& f,
                       const std::string& prefix = "model.visual.");
+    // The same, of a checkpoint whose tower lies across several shards.
+    void load_weights(const std::vector<const brotensor::safetensors::File*>& shards,
+                      const std::string& prefix = "model.visual.");
 
     // Forward pass for a single image.
     //

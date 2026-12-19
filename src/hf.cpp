@@ -66,6 +66,11 @@ std::unique_ptr<Model> Model::load(const std::string& path_s, const LoadOptions&
     alias_gamma_beta(t);
     std::unique_ptr<Model> m(new Model());
     m->impl_->build(cfg, t, opts, m->config_);
+    if (opts.vision) {
+        std::vector<const st::File*> shards;
+        for (const auto& f : t.st_owned) shards.push_back(&f);
+        load_sight(*m->impl_, cfg, shards);
+    }
     if (m->impl_->hy) m->impl_->hy->files = std::move(t.st_owned);  // its host tables point into them
     if (!opts.draft_path.empty()) m->load_draft(opts.draft_path, opts.draft_k);
     return m;
@@ -349,6 +354,7 @@ int Model::cache_len() const { return own_ ? own_->len() : 0; }
 void Model::allocate_cache(int max_seq_len) {
     if (!impl_->a.causal) fail("allocate_cache: an encoder has no cache");
     if (max_seq_len <= 0) fail("allocate_cache: max_seq_len must be positive");
+    forget_prompt(0);
     if (own_ && own_->capacity() == max_seq_len) {
         truncate(*own_, 0);
         return;
@@ -356,8 +362,14 @@ void Model::allocate_cache(int max_seq_len) {
     own_ = std::make_unique<State>(make_state(max_seq_len));
 }
 
-void Model::reset_cache() { if (own_) truncate(*own_, 0); }
-void Model::truncate_cache(int len) { truncate(own(), len); }
+void Model::reset_cache() {
+    forget_prompt(0);
+    if (own_) truncate(*own_, 0);
+}
+void Model::truncate_cache(int len) {
+    truncate(own(), len);
+    forget_prompt(len);
+}
 void Model::forward_last(const int32_t* ids, int L, bt::Tensor& logits, bt::Tensor* hidden) {
     forward_last(own(), ids, L, logits, hidden);
 }

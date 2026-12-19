@@ -163,6 +163,8 @@ target_sources(brolm PRIVATE
     src/hf_hybrid_forward.cpp
     src/hf_hybrid_ple.cpp
     src/hf_hybrid_qsa.cpp
+    src/hf_hybrid_state.cpp
+    src/hf_prompt.cpp
     src/qwen.cpp
     src/qwen_generate.cpp
     src/clip_image.cpp

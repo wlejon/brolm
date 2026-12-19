@@ -268,6 +268,9 @@ struct State::Impl {
 
 // ─── the model ─────────────────────────────────────────────────────────────
 
+struct Sight;
+struct Reading;
+
 struct Model::Impl {
     using S = State::Impl;
     using Norm = impl::Norm;
@@ -285,6 +288,8 @@ struct Model::Impl {
     int draft_k = 4;
     bool capture_hyper_streams = false;
     SpecStats last_spec_stats;
+    std::shared_ptr<Sight> sight;      // the vision tower, if there is one (hf_prompt.cpp)
+    std::shared_ptr<Reading> reading;  // what the model's own cache was read from (hf_prompt.cpp)
     float q_scale = 1.0f;  // a query scale left to run time (its weights are quantized)
 
     // rope tables over positions [0, rope_cap): (cap, head_dim / 2) FP32.
@@ -337,5 +342,8 @@ struct Model::Impl {
 
     void build(const impl::HfConfig& cfg, const impl::Tensors& t, const LoadOptions& opts, Config& out_cfg);
 };
+
+// Loads a hybrid checkpoint's vision tower, if its shards hold one.
+void load_sight(Model::Impl& I, const impl::HfConfig& cfg, const std::vector<const st::File*>& shards);
 
 }  // namespace brolm::hf

@@ -248,6 +248,7 @@ struct HostLMModel {
     std::function<std::string(int32_t)> tokenText;
     std::once_flag vocabOnce;
     std::vector<std::string> vocabPieces;  // built on first grammar use
+    brolm::hf::SpecStats lastStats;        // of the last decode
 
     const std::vector<std::string>& pieces() {
         std::call_once(vocabOnce, [this] {
@@ -667,6 +668,7 @@ struct VlmImage {
     std::vector<float> chw;
     int H = 0;
     int W = 0;
+    std::vector<float> next;  // a second frame of the same size (image.next), or empty
 };
 
 inline bool readVlmImages(Value opts, std::vector<VlmImage>& images, std::string& err) {
@@ -677,8 +679,19 @@ inline bool readVlmImages(Value opts, std::vector<VlmImage>& images, std::string
     auto parseOne = [&](Value v) -> bool {
         std::vector<uint8_t> rgba;
         int w = 0, h = 0;
-        if (!readImageArg(v, rgba, w, h, err)) return false;
-        images.push_back({ rgbaToChwUnit(rgba, w, h), h, w });
+        ev::Persistent one(v);
+        if (!readImageArg(one.get(), rgba, w, h, err)) return false;
+        images.push_back({ rgbaToChwUnit(rgba, w, h), h, w, {} });
+        ev::Persistent next(ev::getProperty(one.get(), "next"));
+        if (ev::isObject(next.get())) {
+            int nw = 0, nh = 0;
+            if (!readImageArg(next.get(), rgba, nw, nh, err)) return false;
+            if (nw != w || nh != h) {
+                err = "image.next must be the image's size";
+                return false;
+            }
+            images.back().next = rgbaToChwUnit(rgba, w, h);
+        }
         return true;
     };
 

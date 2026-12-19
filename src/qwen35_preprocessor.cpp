@@ -16,8 +16,6 @@
 
 #include "brolm/qwen35_preprocessor.h"
 
-#include "broimage/geometric.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -89,10 +87,81 @@ void smart_resize(int height, int width, int factor,
 }
 
 // ──────────────────────────────────────────────────────────────────────────
+// resize
+// ──────────────────────────────────────────────────────────────────────────
+
+namespace {
+
+// The weights of one axis: output i is the sum over k of w[i][k] * in[first[i] + k].
+struct Taps {
+    std::vector<int> first;
+    std::vector<std::vector<float>> w;
+};
+
+// The a = -0.5 cubic, as wide again as the scale when shrinking, normalized
+// over the samples that exist.
+Taps cubic_taps(int in, int out) {
+    const double scale = static_cast<double>(in) / out, wide = std::max(1.0, scale), reach = 2.0 * wide;
+    const auto cubic = [](double x) {
+        x = std::abs(x);
+        if (x < 1.0) return (1.5 * x - 2.5) * x * x + 1.0;
+        if (x < 2.0) return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
+        return 0.0;
+    };
+    Taps t;
+    for (int i = 0; i < out; ++i) {
+        const double mid = (i + 0.5) * scale;
+        const int a = std::max(0, static_cast<int>(mid - reach + 0.5));
+        const int b = std::min(in, static_cast<int>(mid + reach + 0.5));
+        std::vector<double> w;
+        double sum = 0.0;
+        for (int k = a; k < b; ++k) {
+            w.push_back(cubic((k + 0.5 - mid) / wide));
+            sum += w.back();
+        }
+        t.first.push_back(a);
+        t.w.emplace_back();
+        for (double v : w) t.w.back().push_back(static_cast<float>(v / sum));
+    }
+    return t;
+}
+
+// 3 planes of [0, 1] floats, across then down, to whole 8-bit levels.
+std::vector<float> resize_cubic(const float* src, int H, int W, int rH, int rW) {
+    if (H == rH && W == rW) return std::vector<float>(src, src + static_cast<std::size_t>(3) * H * W);
+    const auto level = [](float v) { return std::round(std::clamp(v, 0.0f, 1.0f) * 255.0f) / 255.0f; };
+    const Taps tx = cubic_taps(W, rW), ty = cubic_taps(H, rH);
+    std::vector<float> out(static_cast<std::size_t>(3) * rH * rW), mid(static_cast<std::size_t>(H) * rW);
+    for (int c = 0; c < 3; ++c) {
+        const float* in = src + static_cast<std::size_t>(c) * H * W;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < rW; ++x) {
+                const auto& w = tx.w[static_cast<std::size_t>(x)];
+                const float* row = in + static_cast<std::size_t>(y) * W + tx.first[static_cast<std::size_t>(x)];
+                float s = 0.0f;
+                for (std::size_t k = 0; k < w.size(); ++k) s += w[k] * row[k];
+                mid[static_cast<std::size_t>(y) * rW + x] = W == rW ? s : level(s);
+            }
+        for (int y = 0; y < rH; ++y) {
+            const auto& w = ty.w[static_cast<std::size_t>(y)];
+            const std::size_t y0 = static_cast<std::size_t>(ty.first[static_cast<std::size_t>(y)]);
+            for (int x = 0; x < rW; ++x) {
+                float s = 0.0f;
+                for (std::size_t k = 0; k < w.size(); ++k) s += w[k] * mid[(y0 + k) * rW + x];
+                out[(static_cast<std::size_t>(c) * rH + y) * rW + x] = level(s);
+            }
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+// ──────────────────────────────────────────────────────────────────────────
 // preprocess_image
 // ──────────────────────────────────────────────────────────────────────────
 PreprocessedImage preprocess_image(const float* image_chw, int H, int W,
-                                    const PreprocessConfig& cfg) {
+                                    const PreprocessConfig& cfg, const float* next_chw) {
     if (!image_chw) fail_pre("null image pointer");
     if (H <= 0 || W <= 0) fail_pre("non-positive image dimension");
 
@@ -106,25 +175,22 @@ PreprocessedImage preprocess_image(const float* image_chw, int H, int W,
     int rH = 0, rW = 0;
     smart_resize(H, W, cfg.factor(), cfg.min_pixels, cfg.max_pixels, rH, rW);
 
-    // 2. bilinear resize (per-channel, align_corners=False center-pixel rule).
-    std::vector<float> resized(
-        static_cast<std::size_t>(C) * rH * rW);
-    broimage::resize_chw_f32(image_chw, W, H, C,
-                             resized.data(), rW, rH,
-                             broimage::Filter::Bilinear);
-
-    // 3. normalise: (x - mean) / std per channel.
-    {
+    // 2. resize, and 3. normalise: (x - mean) / std per channel.
+    const auto ready = [&](const float* chw) {
+        std::vector<float> r = resize_cubic(chw, H, W, rH, rW);
         const std::size_t plane = static_cast<std::size_t>(rH) * rW;
         for (int c = 0; c < C; ++c) {
             const float mean    = cfg.mean[c];
             const float inv_std = 1.0f / cfg.std_[c];
-            float* p = resized.data() + static_cast<std::size_t>(c) * plane;
+            float* p = r.data() + static_cast<std::size_t>(c) * plane;
             for (std::size_t i = 0; i < plane; ++i) {
                 p[i] = (p[i] - mean) * inv_std;
             }
         }
-    }
+        return r;
+    };
+    const std::vector<float> resized = ready(image_chw);
+    const std::vector<float> second = next_chw ? ready(next_chw) : std::vector<float>();
 
     // 4. patchify.
     //
@@ -171,10 +237,10 @@ PreprocessedImage preprocess_image(const float* image_chw, int H, int W,
                     const int px_base = (bc * m + mj) * P;
 
                     for (int c = 0; c < C; ++c) {
-                        const float* plane_c =
-                            src + static_cast<std::size_t>(c) * plane;
-                        // tps duplicates of the same frame.
+                        // tps times the one frame, or the two frames.
                         for (int t = 0; t < tps; ++t) {
+                            const float* plane_c =
+                                (next_chw && t > 0 ? second.data() : src) + static_cast<std::size_t>(c) * plane;
                             for (int py = 0; py < P; ++py) {
                                 const float* row =
                                     plane_c + (py_base + py) * rW + px_base;

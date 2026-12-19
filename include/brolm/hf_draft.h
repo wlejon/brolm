@@ -64,6 +64,9 @@ struct SpecStats {
     int64_t verify_steps = 0;
     double draft_ms = 0.0;
     double verify_ms = 0.0;
+    int prompt = 0;           // the prompt's tokens, a picture's rows each counted
+    int reused = 0;           // of them, how many the cache already held
+    double prompt_ms = 0.0;   // reading the rest
 
     double acceptance_rate() const {
         return drafted > 0 ? static_cast<double>(accepted) / static_cast<double>(drafted) : 0.0;
@@ -176,9 +179,10 @@ private:
 // Lossless speculative generation using `model`'s attached `DraftModel`.
 // Identical semantics to `brolm::detail::generate` (greedy, stochastic,
 // penalties, Brass-JIT Grammar, EOS stopping, streaming callback, cancellation).
+// Reads the prompt with Model::read_prompt, so from the longest start kept.
 std::vector<int32_t> generate_speculative(
     Model& model,
-    const std::vector<int32_t>& prompt_ids,
+    const Prompt& prompt,
     int eos_id,
     const brolm::detail::GenerateOptions& opts,
     const std::function<std::string(int32_t)>& decode_fn,
@@ -187,5 +191,16 @@ std::vector<int32_t> generate_speculative(
     int draft_k_override = -1,
     SpecStats* stats_out = nullptr,
     const std::vector<std::string>* vocab_tokens = nullptr);
+
+// The same from token ids alone.
+inline std::vector<int32_t> generate_speculative(
+    Model& model, const std::vector<int32_t>& prompt_ids, int eos_id,
+    const brolm::detail::GenerateOptions& opts, const std::function<std::string(int32_t)>& decode_fn,
+    brolm::detail::TokenCallback callback = nullptr, const std::atomic<bool>* cancel = nullptr,
+    int draft_k_override = -1, SpecStats* stats_out = nullptr,
+    const std::vector<std::string>* vocab_tokens = nullptr) {
+    return generate_speculative(model, model.make_prompt(prompt_ids), eos_id, opts, decode_fn, std::move(callback),
+                                cancel, draft_k_override, stats_out, vocab_tokens);
+}
 
 }  // namespace brolm::hf

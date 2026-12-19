@@ -108,6 +108,9 @@ void Hybrid::reset(HyState& s) const {
             if (t.size()) zero(t);
     s.ctx.assign(s.ctx.size(), a.eos);
     s.len = 0;
+    s.placed = false;
+    s.delta = 0;
+    s.marks.clear();
     s.spec_base_len = -1;
     s.spec_len = -1;
 }
@@ -129,14 +132,9 @@ void Hybrid::ensure_lrep(HyState& s, int L) const {
     s.lrep_rows = L;
 }
 
-void Hybrid::truncate(HyState& s, int len) const {
-    if (len == s.len) return;
-    if (len == 0) {
-        reset(s);
-        return;
-    }
+void Hybrid::truncate_window(HyState& s, int len) const {
     if (s.spec_base_len < 0 || len < s.spec_base_len || len > s.spec_len) {
-        fail("truncate: a hybrid model's state rolls back only within the last speculative window or to empty");
+        fail("truncate: a hybrid model's state goes back only to a mark, within the last speculative window, or to empty");
     }
     const int keep = len - s.spec_base_len;
     for (std::size_t i = 0; i < layers.size(); ++i) {
@@ -421,10 +419,13 @@ void Hybrid::run(HyState& s, const bt::Tensor& in, int L, Mode mode, bool record
 }
 
 void Hybrid::forward(HyState& s, const int32_t* ids, int L, bool last_only, bt::Tensor& logits,
-                     bt::Tensor* hidden, bool capture_streams) {
+                     bt::Tensor* hidden, bool capture_streams, const HyPictures* pics) {
     if (L <= 0) fail("forward: L must be positive");
     if (s.len + L > s.max_seq) fail("forward: the cache is full (allocate_cache / make_state larger)");
-    if (L == 1 && last_only && bt::graph_capture_available(dev)) {
+    if (pics && (!last_only || static_cast<int>(pics->t.size()) != L || pics->h.size() != pics->t.size() ||
+                 pics->w.size() != pics->t.size() || pics->at.size() != pics->rows.size()))
+        fail("forward: pictures come with a position for every row, and the last row's logits only");
+    if (L == 1 && last_only && !pics && bt::graph_capture_available(dev)) {
         step(s, ids, logits, hidden, capture_streams);
         return;
     }
@@ -456,10 +457,16 @@ void Hybrid::forward(HyState& s, const int32_t* ids, int L, bool last_only, bt::
         const bool last_chunk = c0 + n == L;
         std::vector<float> rows;
         host_rows(s, ids + c0, n, rows);
+        if (pics)
+            for (std::size_t i = 0; i < pics->at.size(); ++i) {
+                const int r = pics->at[i] - c0;
+                if (r >= 0 && r < n)
+                    std::copy_n(pics->rows[i], a.H, rows.begin() + static_cast<std::ptrdiff_t>(r) * a.H);
+            }
         s.emb = bt::Tensor::from_host_on(dev, rows.data(), 1, static_cast<int>(rows.size()));
-        ensure_rope(s.len + n);
-        s.cos_cur = impl::row_view(cos_all, s.len, n);
-        s.sin_cur = impl::row_view(sin_all, s.len, n);
+        place(s, n, pics, c0);
+        s.cos_cur = impl::row_view(cos_rows(s), s.len, n);
+        s.sin_cur = impl::row_view(sin_rows(s), s.len, n);
         indexer_tables(s, n, Mode::Prefill);
         s.captured = false;  // the step graph holds this scratch's old buffers
         s.graph = bt::CudaGraph{};
@@ -484,6 +491,11 @@ void Hybrid::forward(HyState& s, const int32_t* ids, int L, bool last_only, bt::
             bt::copy_d2d(part, 0, all_logits, c0 * a.vocab, n * a.vocab);
         }
     }
+    if (pics) {
+        int32_t top = 0;
+        for (const auto* ax : {&pics->t, &pics->h, &pics->w}) top = std::max(top, *std::max_element(ax->begin(), ax->end()));
+        s.delta = top + 1 - s.len;
+    }
     if (!last_only) logits = std::move(all_logits);
     if (hidden) *hidden = std::move(all_hidden);
 }
@@ -500,9 +512,9 @@ void Hybrid::step(HyState& s, const int32_t* tok, bt::Tensor& logits, bt::Tensor
     std::vector<int32_t> si = {pos, pos + 1, pos / R, a.ix_budget / R * R + (pos + 1) % R};
     for (int t = 0; t < R - 1; ++t) si.push_back(std::min(cg * R + t, pos));
     s.stage_i.copy_from_host_raw(si.data(), si.size() * sizeof(int32_t));
-    ensure_rope(pos + 1);
-    bt::copy_d2d(cos_all, pos * half, s.cos_t, 0, half);
-    bt::copy_d2d(sin_all, pos * half, s.sin_t, 0, half);
+    place(s, 1, nullptr, 0);
+    bt::copy_d2d(cos_rows(s), pos * half, s.cos_t, 0, half);
+    bt::copy_d2d(sin_rows(s), pos * half, s.sin_t, 0, half);
     // views, not copies (Tensor's copy-assign deep-copies): the graph reads
     // the staged tables each replay
     s.cos_cur = bt::Tensor::view(dev, s.cos_t.data, 1, half, bt::Dtype::FP32);

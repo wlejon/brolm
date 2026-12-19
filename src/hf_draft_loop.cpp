@@ -63,7 +63,7 @@ void download_raw_rows(const bt::Tensor& t, std::vector<uint8_t>& raw) {
 
 std::vector<int32_t> generate_speculative(
     Model& model,
-    const std::vector<int32_t>& prompt_ids,
+    const Prompt& prompt,
     int eos_id,
     const brolm::detail::GenerateOptions& opts,
     const std::function<std::string(int32_t)>& decode_fn,
@@ -73,6 +73,7 @@ std::vector<int32_t> generate_speculative(
     SpecStats* stats_out,
     const std::vector<std::string>* vocab_tokens) {
     brolm::detail::ModelGateGuard<Model> gateGuard(model, 0);
+    const std::vector<int32_t>& prompt_ids = prompt.ids;
     std::vector<int32_t> generated;
     SpecStats stats;
     auto finish = [&]() {
@@ -119,15 +120,16 @@ std::vector<int32_t> generate_speculative(
     auto effective_cb = callback ? callback : opts.on_token;
     const int max_k = (dm && eff_k > 0) ? std::min(eff_k, 8) : 0;
     const int max_seq = static_cast<int>(prompt_ids.size()) + opts.max_new_tokens + max_k + 2;
-    model.allocate_cache(max_seq);
 
-    // 1. Prompt prefill (with hidden states when drafting is active)
-    bt::Tensor logits, hidden_prompt;
-    model.forward_last(prompt_ids.data(), static_cast<int>(prompt_ids.size()), logits,
-                       max_k > 0 ? &hidden_prompt : nullptr);
+    // 1. Prompt prefill, the drafter reading along when drafting is active
+    bt::Tensor logits, h_frontier;
+    const auto tp0 = clk::now();
+    stats.reused = model.read_prompt(prompt, max_seq, logits, max_k > 0 ? &h_frontier : nullptr);
+    stats.prompt = static_cast<int>(prompt_ids.size());
     if (cancel && cancel->load(std::memory_order_acquire)) return finish();
 
     std::vector<float> row = brolm::detail::last_row_fp32(logits);
+    stats.prompt_ms = ms_since(tp0);
     if (has_grammar && !mask_row(grammar_state, row)) return finish();
     int next = sample_token(row.data(), vocab, sp, rng, context.data(), static_cast<int>(context.size()));
     if (stop && next == eos_id) return finish();
@@ -158,17 +160,8 @@ std::vector<int32_t> generate_speculative(
         return finish();
     }
 
-    // 2. Initialize & prefill DraftState on prompt transitions
-    DraftState ds;
-    dm->reset(ds, max_seq);
-    const int Lp = static_cast<int>(prompt_ids.size());
-    ds.ctx_prev2 = dm->config().eos_token_id;
-    ds.ctx_prev1 = prompt_ids[0];
-    if (Lp >= 2) {
-        dm->advance(ds, model, row_view(hidden_prompt, 0, Lp - 1), prompt_ids.data() + 1, Lp - 1);
-    }
-
-    bt::Tensor h_frontier = row_view(hidden_prompt, Lp - 1, 1).clone();
+    // 2. The drafter stands at the prompt's end (Model::read_prompt)
+    DraftState& ds = model.draft_state();
     int32_t tok_frontier = static_cast<int32_t>(next);
 
     const auto& sl_ids = dm->shortlist_ids();
