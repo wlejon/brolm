@@ -131,11 +131,16 @@ struct Reader {
         // rows [r0, r0 + n) of `out` from an entry's raw rows, quantized on the device
         auto put = [&](const Entry& src, int r0, int n) {
             const st::TensorView& v = sv_of(src);
+            bt::Tensor dst = bt::Tensor::view(dev, static_cast<uint8_t*>(out.data) + r0 * rb, n, K, q);
+            if (!dev.is_gpu()) {  // the CPU quantizes FP32 only
+                std::vector<float> h = f32(src, static_cast<int64_t>(n) * K);
+                bt::quantize_gguf(bt::Tensor::from_host_on(dev, h.data(), n, K), q, dst);
+                return;
+            }
             const bt::Dtype sd = v.dtype == st::Dtype::BF16  ? bt::Dtype::BF16
                                  : v.dtype == st::Dtype::F16 ? bt::Dtype::FP16
                                                              : bt::Dtype::FP32;
             const bt::Tensor raw = bt::Tensor::from_raw_bytes_on(dev, v.data, n, K, sd, v.nbytes);
-            bt::Tensor dst = bt::Tensor::view(dev, static_cast<uint8_t*>(out.data) + r0 * rb, n, K, q);
             bt::quantize_gguf(raw, q, dst);
         };
         put(x, 0, E * N);
