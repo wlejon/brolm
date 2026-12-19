@@ -10,6 +10,8 @@
 //       prints brotensor's profile of one prefill and of the decode steps.
 //   brolm_hf encode <dir> --ids 1,2,3 | --ids-file ids.i32 [--out file.f32] [--bidirectional]
 //       Final hidden states (L x hidden, FP32).
+//   brolm_hf see <dir> --image file.ppm [--max-pixels N] [--out file.f32]
+//       The rows the checkpoint's vision tower makes of a picture (binary PPM).
 
 #include "brolm/hf.h"
 #include "brolm/hf_draft.h"
@@ -50,6 +52,24 @@ std::vector<int32_t> parse_ids(const std::string& s) {
     return ids;
 }
 
+// A binary PPM (P6, 8 bits) as 3 x h x w floats in [0, 1].
+std::vector<float> read_ppm(const std::string& path, int& w, int& h) {
+    std::ifstream f(path, std::ios::binary);
+    std::string magic;
+    int top = 0;
+    if (!(f >> magic >> w >> h >> top) || magic != "P6" || top != 255 || w <= 0 || h <= 0)
+        throw std::runtime_error(path + ": not an 8-bit binary PPM");
+    f.get();
+    const std::size_t n = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+    std::vector<unsigned char> rgb(3 * n);
+    if (!f.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size())))
+        throw std::runtime_error(path + ": cut short");
+    std::vector<float> chw(3 * n);
+    for (std::size_t i = 0; i < n; ++i)
+        for (std::size_t c = 0; c < 3; ++c) chw[c * n + i] = static_cast<float>(rgb[3 * i + c]) / 255.0f;
+    return chw;
+}
+
 std::vector<float> to_host_f32(const bt::Tensor& t) {
     bt::Tensor f;
     bt::cast(t, f, bt::Dtype::FP32);
@@ -61,15 +81,15 @@ std::vector<float> to_host_f32(const bt::Tensor& t) {
 int run(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr,
-                     "usage: brolm_hf describe|generate|bench|encode <dir> [--ids a,b,c] [--new N] "
+                     "usage: brolm_hf describe|generate|bench|encode|see <dir> [--ids a,b,c] [--new N] "
                      "[--prompt N] [--reps R] [--out file] [--bidirectional] [--bf16] [--q4-trunk] "
                      "[--draft <dir>] [--draft-k K]\n");
         return 2;
     }
     const std::string cmd = argv[1];
     const std::string dir = argv[2];
-    std::string ids_s, out;
-    int new_tokens = 32, prompt = 128, reps = 3;
+    std::string ids_s, out, image;
+    int new_tokens = 32, prompt = 128, reps = 3, max_pixels = 1 << 20;
     float draft_margin = 0.0f, draft_stop_margin = 0.0f;
     bool profile = false;
     brolm::hf::LoadOptions opts;
@@ -90,6 +110,8 @@ int run(int argc, char** argv) {
         else if (a == "--reps") reps = std::stoi(next());
         else if (a == "--profile") profile = true;
         else if (a == "--out") out = next();
+        else if (a == "--image") image = next();
+        else if (a == "--max-pixels") max_pixels = std::stoi(next());
         else if (a == "--bidirectional") opts.bidirectional = true;
         else if (a == "--bf16") opts.bf16 = true;
         else if (a == "--q4-trunk") opts.q4_trunk = true;
@@ -119,6 +141,21 @@ int run(int argc, char** argv) {
         if (!out.empty()) {
             std::ofstream f(out, std::ios::binary);
             f.write(reinterpret_cast<const char*>(h.data()), static_cast<std::streamsize>(h.size() * sizeof(float)));
+        }
+        return 0;
+    }
+
+    if (cmd == "see") {
+        if (image.empty()) throw std::runtime_error("see needs --image");
+        int w = 0, h = 0;
+        const std::vector<float> chw = read_ppm(image, w, h);
+        t0 = clk::now();
+        const auto pic = model->see(chw.data(), h, w, max_pixels);
+        std::printf("picture %d x %d: %d x %d rows, %.1f ms\n", w, h, pic->h, pic->w, ms_since(t0));
+        if (!out.empty()) {
+            std::ofstream f(out, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(pic->rows.data()),
+                    static_cast<std::streamsize>(pic->rows.size() * sizeof(float)));
         }
         return 0;
     }

@@ -10,6 +10,7 @@ brolm_hf describe <path>                      # what the reader made of it
 brolm_hf generate <path> --ids 1,2,3 --new 16 # greedy continuation
 brolm_hf bench <path> --prompt 128 --new 64   # prefill / decode timing
 brolm_hf encode <path> --ids-file ids.i32 --out h.f32 [--bidirectional]
+brolm_hf see <path> --image pic.ppm --out rows.f32 # a vision tower's rows
 ```
 
 It is also the model under brolm's named classes: `qwen::Qwen3Model`,
