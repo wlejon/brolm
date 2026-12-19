@@ -238,6 +238,35 @@ void test_speculative_equivalence() {
         }
     }
 
+    // 1b. A prompt read on from a kept start: the same tokens, and the drafter,
+    // gone back along, offers just what one that read it all does.
+    {
+        std::vector<int32_t> shared, a, b;
+        for (int i = 0; i < 19; ++i) shared.push_back(2 + (i * 37) % 120);
+        a = b = shared;
+        for (int i = 0; i < 6; ++i) a.push_back(2 + (i * 11) % 120);
+        for (int i = 0; i < 9; ++i) b.push_back(2 + (i * 53 + 5) % 120);
+        brolm::detail::GenerateOptions g;
+        g.max_new_tokens = 24;
+        g.stop_on_eos = false;
+        g.sampling.temperature = 0.0f;
+        const auto run = [&](const std::vector<int32_t>& ids, brolm::hf::SpecStats& st) {
+            return brolm::hf::generate_speculative(*m, m->make_prompt(ids, {}, 19), -1, g, nullptr, nullptr, nullptr, 4,
+                                                   &st);
+        };
+        brolm::hf::SpecStats fresh, again;
+        m->allocate_cache(8);
+        const auto want = run(b, fresh);
+        CHECK(fresh.reused == 0 && fresh.prompt == 28);
+        m->allocate_cache(8);
+        run(a, again);
+        const auto got = run(b, again);
+        CHECK(again.reused == 19);
+        CHECK(got == want);
+        CHECK(again.drafted == fresh.drafted && again.accepted == fresh.accepted &&
+              again.verify_steps == fresh.verify_steps);
+    }
+
     // 2. Greedy equivalence WITH repetition + DRY penalties
     {
         const std::vector<int32_t> prompt = {5, 12, 37, 2, 99};

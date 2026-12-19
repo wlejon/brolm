@@ -242,7 +242,8 @@ public:
     // order; `keep` counts ids as given.
     Prompt make_prompt(const std::vector<int32_t>& ids, std::vector<std::shared_ptr<const Picture>> pictures = {},
                        int keep = 0) const;
-    // Makes the cache hold the prompt, with room for `capacity` tokens, and
+    // Makes the cache hold the prompt, with room for `capacity` tokens (more
+    // when it has a start to keep, so that longer ones find room too), and
     // writes `logits` := (1, vocab) for its last one. Goes back to the longest
     // start kept from the prompts before that begins this one, and returns
     // that length: only what follows was read. `last_hidden` also takes the

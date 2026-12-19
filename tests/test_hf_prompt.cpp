@@ -93,9 +93,14 @@ void test_kept_starts(Model& m) {
     other[3] = other[3] == 5 ? 6 : 5;
     CHECK(m.read_prompt(m.make_prompt(other, {}, 21), 100, l) == 0);
     CHECK(apart(l, fresh(other)) < kSame);
-    // More room than there is starts over.
-    CHECK(m.read_prompt(m.make_prompt(other, {}, 21), 200, l) == 0);
+    // One that needs more room than the last had still goes on from its start.
+    CHECK(m.read_prompt(m.make_prompt(other, {}, 21), 200, l) == 21);
     CHECK(apart(l, fresh(other)) < kSame);
+    // With nothing to keep the cache is as large as was asked.
+    m.allocate_cache(40);
+    CHECK(m.read_prompt(m.make_prompt(a), 100, l) == 0);
+    CHECK(m.read_prompt(m.make_prompt(a), 101, l) == 0);
+    CHECK(apart(l, fresh(a)) < kSame);
     std::printf("ok: kept starts\n");
 }
 

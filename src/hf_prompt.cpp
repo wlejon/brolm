@@ -168,6 +168,9 @@ void Model::forget_prompt(int len) {
     std::erase_if(R->keeps, [&](const Reading::Keep& k) { return k.len > len; });
 }
 
+// Tokens the cache holds at least, once prompts share a start.
+static constexpr int kSharedRoom = 8192;
+
 int Model::read_prompt(const Prompt& p, int capacity, bt::Tensor& logits, bt::Tensor* last_hidden) {
     Impl& I = *impl_;
     const int L = static_cast<int>(p.ids.size());
@@ -210,7 +213,12 @@ int Model::read_prompt(const Prompt& p, int capacity, bt::Tensor& logits, bt::Te
     // Where to go on from. At least one token is read, for its logits.
     int base = 0;
     if (!own_ || own_->capacity() < capacity) {
-        own_ = std::make_unique<State>(make_state(std::max(capacity, own_ ? own_->capacity() : 0)));
+        // Prompts that share a start come one after another, each a little
+        // longer: room for those too, as a new cache has to read it all again.
+        int room = std::max(capacity, own_ ? own_->capacity() : 0);
+        if (p.keep > 0) room = std::max(capacity, std::max(kSharedRoom, own_ ? 2 * own_->capacity() : 0));
+        if (I.has_table()) room = std::max(capacity, std::min(room, I.a.max_positions));
+        own_ = std::make_unique<State>(make_state(room));
         R.keys.clear();
         R.keeps.clear();
         R.draft_rows = 0;
